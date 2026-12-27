@@ -207,10 +207,15 @@ find_all_predecessors(const bi_context *ctx, bi_block *b, BITSET_WORD *out)
     if all((mesa_build / t).is_file() for t in MESA_TARGETS):
         if patched_fap and (mesa_build / "build.ninja").is_file():
             print("[1/5] Mesa static libs cached — incrementally rebuilding libpanfrost_bifrost.a", flush=True)
-            run(["ninja", "-C", mesa_build, "-j", str(os.cpu_count() or 4), "src/panfrost/compiler/bifrost/libpanfrost_bifrost.a"], env=env)
+            try:
+                run(["ninja", "-C", mesa_build, "-j", str(os.cpu_count() or 4), "src/panfrost/compiler/bifrost/libpanfrost_bifrost.a"], env=env)
+                return
+            except subprocess.CalledProcessError:
+                print("[1/5] Incremental ninja failed (runner/SDK changed?) — falling back to clean Mesa build", flush=True)
+                shutil.rmtree(mesa_build)
         else:
             print("[1/5] Mesa Panfrost Valhall v11 static libs cached — skipping Meson/Ninja!", flush=True)
-        return
+            return
 
     options = [
         "-Dgallium-drivers=",
