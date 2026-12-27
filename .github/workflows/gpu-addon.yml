@@ -84,8 +84,9 @@ jobs:
           path: |
             work/mesa-macos-build
             work/rust-target
-          key: tb375fc-nativemali-macos-v1-${{ env.MESA_REVISION }}-${{ hashFiles('upstream/drivers/ipados27-nativemali/Cargo.lock', 'upstream/userspace/panvk-darwin/mesa-panvk-darwin.patch') }}
+          key: tb375fc-nativemali-macos-v2-${{ env.MESA_REVISION }}-${{ hashFiles('upstream/drivers/ipados27-nativemali/Cargo.lock', 'upstream/userspace/panvk-darwin/mesa-panvk-darwin.patch') }}
           restore-keys: |
+            tb375fc-nativemali-macos-v2-${{ env.MESA_REVISION }}-
             tb375fc-nativemali-macos-v1-${{ env.MESA_REVISION }}-
 
       - name: Build Pure NativeMetal-on-Mali-G615 NativeAdrenoMetal.bundle (macOS arm64e)

@@ -92,8 +92,85 @@ def build_mesa(mesa_src: Path, panvk_dir: Path, mesa_build: Path, sdk: str, clan
         run(["git", "-C", mesa_src, "apply", "--whitespace=nowarn", str(panvk_dir / "mesa-panvk-darwin.patch")])
         marker.write_text("ok\n")
 
+    # v13: Replace O(N^2) find_all_predecessors() in Mesa Bifrost/Valhall bifrost_compile.c
+    # with an O(V + E) backward worklist. WindowServer[172] hung at 100% CPU for 4+ min inside
+    # bi_spill_ssa -> compute_w_entry_loop_header -> bi_find_loop_blocks -> find_all_predecessors.
+    bf_compile = mesa_src / "src/panfrost/compiler/bifrost/bifrost_compile.c"
+    bf_src = bf_compile.read_text()
+    old_fap = """static void
+find_all_predecessors(const bi_context *ctx, bi_block *b, BITSET_WORD *out)
+{
+   assert(out);
+   assert(b);
+
+   BITSET_CLEAR_COUNT(out, 0, ctx->num_blocks);
+
+   /* If the CFG was one long chain, we would require |blocks|-1 iters to
+    * propagate the in_loop info all the way through.
+    */
+   for (uint32_t iter = 0; iter < ctx->num_blocks - 1; ++iter) {
+      bi_foreach_block(ctx, block) {
+         bi_foreach_successor(block, succ) {
+            if (succ == b || BITSET_TEST(out, succ->index)) {
+               BITSET_SET(out, block->index);
+               break;
+            }
+         }
+      }
+   }
+}"""
+    new_fap = """static void
+find_all_predecessors(const bi_context *ctx, bi_block *b, BITSET_WORD *out)
+{
+   assert(out);
+   assert(b);
+
+   BITSET_CLEAR_COUNT(out, 0, ctx->num_blocks);
+
+   if (ctx->num_blocks == 0)
+      return;
+
+   bi_block **stack = ralloc_array(NULL, bi_block *, ctx->num_blocks);
+   uint32_t top = 0;
+
+   bi_foreach_predecessor(b, pred) {
+      bi_block *p = *pred;
+      if (p && !BITSET_TEST(out, p->index)) {
+         BITSET_SET(out, p->index);
+         stack[top++] = p;
+      }
+   }
+
+   while (top > 0) {
+      bi_block *cur = stack[--top];
+      bi_foreach_predecessor(cur, pred) {
+         bi_block *p = *pred;
+         if (p && !BITSET_TEST(out, p->index)) {
+            BITSET_SET(out, p->index);
+            stack[top++] = p;
+         }
+      }
+   }
+
+   ralloc_free(stack);
+}"""
+    patched_fap = False
+    if old_fap in bf_src:
+        assert bf_src.count(old_fap) == 1, "Expected exactly 1 find_all_predecessors() match"
+        bf_compile.write_text(bf_src.replace(old_fap, new_fap, 1))
+        patched_fap = True
+        print("[1/5] Patched bifrost_compile.c find_all_predecessors() -> O(V+E) backward worklist", flush=True)
+    elif new_fap in bf_src:
+        print("[1/5] bifrost_compile.c find_all_predecessors() already patched", flush=True)
+    else:
+        raise AssertionError("find_all_predecessors() target string not found in bifrost_compile.c")
+
     if all((mesa_build / t).is_file() for t in MESA_TARGETS):
-        print("[1/5] Mesa Panfrost Valhall v11 static libs cached — skipping Meson/Ninja!", flush=True)
+        if patched_fap and (mesa_build / "build.ninja").is_file():
+            print("[1/5] Mesa static libs cached — incrementally rebuilding libpanfrost_bifrost.a", flush=True)
+            run(["ninja", "-C", mesa_build, "-j", str(os.cpu_count() or 4), "src/panfrost/compiler/bifrost/libpanfrost_bifrost.a"])
+        else:
+            print("[1/5] Mesa Panfrost Valhall v11 static libs cached — skipping Meson/Ninja!", flush=True)
         return
 
     # Stub out mesa_clc / vtn_bindgen2 / panfrost_compile so meson setup succeeds without host LLVM-CLC
