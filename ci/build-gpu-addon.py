@@ -165,16 +165,10 @@ find_all_predecessors(const bi_context *ctx, bi_block *b, BITSET_WORD *out)
     else:
         raise AssertionError("find_all_predecessors() target string not found in bifrost_compile.c")
 
-    if all((mesa_build / t).is_file() for t in MESA_TARGETS):
-        if patched_fap and (mesa_build / "build.ninja").is_file():
-            print("[1/5] Mesa static libs cached — incrementally rebuilding libpanfrost_bifrost.a", flush=True)
-            run(["ninja", "-C", mesa_build, "-j", str(os.cpu_count() or 4), "src/panfrost/compiler/bifrost/libpanfrost_bifrost.a"])
-        else:
-            print("[1/5] Mesa Panfrost Valhall v11 static libs cached — skipping Meson/Ninja!", flush=True)
-        return
-
     # Stub out mesa_clc / vtn_bindgen2 / panfrost_compile so meson setup succeeds without host LLVM-CLC
     # (our 16 static compiler/lib targets never invoke them!)
+    # Create stub_bin, cross file, and env before checking cached static libs so an incremental
+    # ninja rebuild (e.g. after patching bifrost_compile.c) succeeds if meson regenerates build.ninja.
     stub_bin = mesa_build.parent / "meson-stubs"
     stub_bin.mkdir(parents=True, exist_ok=True)
     for name in ("mesa_clc", "vtn_bindgen2", "panfrost_compile"):
@@ -209,6 +203,14 @@ find_all_predecessors(const bi_context *ctx, bi_block *b, BITSET_WORD *out)
     env = os.environ.copy()
     env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
     env.update(CC=clang, CXX=clangxx, CFLAGS="", CXXFLAGS="", CPPFLAGS="", LDFLAGS="")
+
+    if all((mesa_build / t).is_file() for t in MESA_TARGETS):
+        if patched_fap and (mesa_build / "build.ninja").is_file():
+            print("[1/5] Mesa static libs cached — incrementally rebuilding libpanfrost_bifrost.a", flush=True)
+            run(["ninja", "-C", mesa_build, "-j", str(os.cpu_count() or 4), "src/panfrost/compiler/bifrost/libpanfrost_bifrost.a"], env=env)
+        else:
+            print("[1/5] Mesa Panfrost Valhall v11 static libs cached — skipping Meson/Ninja!", flush=True)
+        return
 
     options = [
         "-Dgallium-drivers=",
