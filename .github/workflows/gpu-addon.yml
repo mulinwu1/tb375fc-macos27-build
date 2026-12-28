@@ -102,7 +102,11 @@ jobs:
 
       - name: Package NativeAdrenoMetal.bundle tarball
         run: |
-          tar -czf native-mali-bundle.tar.gz -C out-bundle NativeAdrenoMetal.bundle trust.json
+          if [ -f out-bundle/tb375fc-connsys-ctl ]; then
+            tar -czf native-mali-bundle.tar.gz -C out-bundle NativeAdrenoMetal.bundle trust.json tb375fc-connsys-ctl
+          else
+            tar -czf native-mali-bundle.tar.gz -C out-bundle NativeAdrenoMetal.bundle trust.json
+          fi
           ls -lh native-mali-bundle.tar.gz
           cat out-bundle/trust.json
 

@@ -981,6 +981,31 @@ def main():
         "exe_bytes": exe.stat().st_size,
         "stack": "native-mali-v11",
     }
+    ctl_src = Path(__file__).resolve().parent / "tb375fc-connsys-ctl.c"
+    if is_macos and ctl_src.is_file():
+        ctl_out = args.out / "tb375fc-connsys-ctl"
+        ctl_inc = Path(__file__).resolve().parent.parent / "package/wireless"
+        run([
+            clang, "-target", "arm64e-apple-macos15.0", "-isysroot", sdk,
+            "-O2", f"-I{ctl_inc}",
+            "-framework", "IOKit", "-framework", "CoreFoundation",
+            ctl_src, "-o", ctl_out,
+        ])
+        run([strip, "-x", ctl_out])
+        run([
+            "codesign", "--force", "--sign", "-", "--pagesize", "4096",
+            "--identifier", "org.tb375fc.connsys-ctl", ctl_out,
+        ])
+        run(["codesign", "--verify", "--strict", ctl_out])
+        ctl_detail = subprocess.run(
+            ["codesign", "--display", "--verbose=4", str(ctl_out)],
+            capture_output=True, text=True, check=True,
+        ).stderr
+        ctl_cdhash = re.search(r"^CDHash=([a-f0-9]{40})$", ctl_detail, re.M)[1]
+        assert re.search(r"^Page size=4096$", ctl_detail, re.M), ctl_detail
+        trust["connsys_ctl_cdhash"] = ctl_cdhash
+        trust["connsys_ctl_bytes"] = ctl_out.stat().st_size
+        print(f"[5/5] Built tb375fc-connsys-ctl ({ctl_out.stat().st_size:,} B, CDHash={ctl_cdhash})", flush=True)
     (args.out / "trust.json").write_text(json.dumps(trust, indent=2) + "\n")
     print(oL)
     print("[5/5] PASS:", json.dumps(trust, indent=2), flush=True)

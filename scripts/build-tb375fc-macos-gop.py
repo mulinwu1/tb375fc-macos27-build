@@ -389,56 +389,289 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
 
     text = text.replace('mapDeviceMemoryWithIndex(0,kIOMapInhibitCache)', 'mapDeviceMemoryWithIndex(0,kIOMapWriteCombineCache)', 1)
 
+    # Enable live VSync from boot-arg "vsync=<Hz>" (fallback to upstream "sheng-vsync=<Hz>").
+    vsync_old = 'unsigned hz=0;PE_parse_boot_argn("sheng-vsync",&hz,sizeof(hz));return hz;'
+    if text.count(vsync_old) != 1:
+        raise SystemExit('NativeLegacyDisplay.cpp native_legacy_refresh_hz anchor changed')
+    text = text.replace(
+        vsync_old,
+        'unsigned hz=0;PE_parse_boot_argn("sheng-vsync",&hz,sizeof(hz));if(!hz)PE_parse_boot_argn("vsync",&hz,sizeof(hz));return hz;',
+        1,
+    )
+
+    # Include locks/thread headers for the 4-thread work-stealing dirty-hashed stripe blitter.
+    iolib_inc = '#include <IOKit/IOLib.h>'
+    if text.count(iolib_inc) != 1:
+        raise SystemExit('NativeLegacyDisplay.cpp IOLib.h include changed')
+    text = text.replace(
+        iolib_inc,
+        iolib_inc + '\n#include <IOKit/IOLocks.h>\n#include <kern/thread.h>',
+        1,
+    )
+
     # Wait for Mali-G615 WindowServer CSG0 to finish rendering before cache-flushing and
-    # reading the IOSurface (prevents half-drawn/flickering Metal frames on didSchedule swaps).
+    # reading the IOSurface (prevents half-drawn/flickering Metal frames on didSchedule swaps),
+    # and use a 4-thread work-stealing 16-row dirty-hashed stripe blitter for 1:1 BGRA8888.
     dcache_decl = 'extern "C" void flush_dcache64(addr64_t addr,unsigned count,int phys);'
     if text.count(dcache_decl) != 1:
         raise SystemExit('NativeLegacyDisplay.cpp flush_dcache64 decl changed')
-    text = text.replace(
-        dcache_decl,
-        dcache_decl + '\nextern "C" uint32_t tb375fc_mali_wait_ws_idle(uint32_t max_us);',
-        1,
-    )
+    parallel_blitter = r'''
+extern "C" uint32_t tb375fc_mali_wait_ws_idle(uint32_t max_us);
+
+namespace {
+static constexpr uint32_t kParWorkers = 3u;
+static constexpr uint32_t kParMaxDim = 4096u;
+struct ParBlitJob {
+    volatile void *dst;
+    uint64_t dstStride;
+    uint64_t dstLength;
+    const void *src;
+    uint64_t srcStride;
+    uint64_t srcLength;
+    uint64_t *prevH1;
+    uint64_t *prevH2;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stripeRows;
+    bool forceFull;
+};
+struct alignas(64) ParWorkerSlot {
+    uint32_t dirtyOut;
+    uint32_t sleeping;
+    uint32_t *rowBuf;
+};
+static IOLock *gParLock = nullptr;
+static ParBlitJob gParShared = {};
+static ParWorkerSlot gParSlots[kParWorkers] = {};
+static volatile uint32_t gParEpoch = 0;
+static volatile uint32_t gParNextRow = 0;
+static volatile uint32_t gParDoneCount = 0;
+static uint32_t gParWorkerCount = 0;
+static bool gParWorkersInit = false;
+static uint32_t *gParRowBufMain = nullptr;
+static uint64_t gParPrevH1[kParMaxDim];
+static uint64_t gParPrevH2[kParMaxDim];
+static uint32_t gParPrevW = 0, gParPrevH = 0, gParFrameSeq = 0;
+
+static uint32_t parBgraSteal(const ParBlitJob &j, uint32_t *rowBuf) {
+    const size_t rowBytes = (size_t)j.width * 4u;
+    uint32_t dirtyRows = 0;
+    const uint32_t sRows = j.stripeRows ? j.stripeRows : 16u;
+    for (;;) {
+        const uint32_t sb = __atomic_fetch_add(&gParNextRow, sRows, __ATOMIC_RELAXED);
+        if (sb >= j.height) break;
+        const uint32_t se = (sb + sRows < j.height) ? (sb + sRows) : j.height;
+        const uint64_t off = j.srcStride * sb;
+        uint64_t len = j.srcStride * (se - sb);
+        if (off < j.srcLength) {
+            if (off + len > j.srcLength) len = j.srcLength - off;
+            flush_dcache64((addr64_t)(reinterpret_cast<uintptr_t>(j.src) + off), (unsigned)len, false);
+        }
+        for (uint32_t y = sb; y < se; ++y) {
+            const uint32_t *in = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(j.src) + j.srcStride * y);
+            const uint64_t *in64 = reinterpret_cast<const uint64_t *>(in);
+            uint64_t h0 = 0x100000001b3ULL, h1 = 0x9e3779b97f4a7c15ULL;
+            uint64_t h2 = 0xbf58476d1ce4e5b9ULL, h3 = 0x94d049bb133111ebULL;
+            uint32_t x = 0;
+            for (; x + 8u <= j.width; x += 8u) {
+                const uint64_t q0 = in64[(x >> 1) + 0u], q1 = in64[(x >> 1) + 1u];
+                const uint64_t q2 = in64[(x >> 1) + 2u], q3 = in64[(x >> 1) + 3u];
+                h0 = (h0 + q0) ^ q2;
+                h1 = (h1 ^ q1) + q3;
+                h2 = (h2 + q2) ^ q1;
+                h3 = (h3 ^ q3) + q0;
+                h0 = (h0 << 7) | (h0 >> 57);
+                h2 = (h2 << 13) | (h2 >> 51);
+            }
+            for (; x < j.width; ++x) {
+                h0 = (h0 + in[x]) ^ (h0 >> 17);
+            }
+            const uint64_t fh1 = (h0 ^ (h2 * 0x9e3779b97f4a7c15ULL)) + (h1 >> 11);
+            const uint64_t fh2 = (h1 ^ (h3 * 0xbf58476d1ce4e5b9ULL)) + (h0 >> 13);
+            if (!j.forceFull && fh1 == j.prevH1[y] && fh2 == j.prevH2[y]) continue;
+            j.prevH1[y] = fh1;
+            j.prevH2[y] = fh2;
+            dirtyRows++;
+            uint64_t *out64 = reinterpret_cast<uint64_t *>(rowBuf);
+            uint32_t cx = 0;
+            for (; cx + 8u <= j.width; cx += 8u) {
+                const uint32_t i = cx >> 1;
+                out64[i + 0u] = in64[i + 0u] | 0xff000000ff000000ULL;
+                out64[i + 1u] = in64[i + 1u] | 0xff000000ff000000ULL;
+                out64[i + 2u] = in64[i + 2u] | 0xff000000ff000000ULL;
+                out64[i + 3u] = in64[i + 3u] | 0xff000000ff000000ULL;
+            }
+            for (; cx < j.width; ++cx) {
+                rowBuf[cx] = in[cx] | 0xff000000u;
+            }
+            uint8_t *dstRow = const_cast<uint8_t *>(static_cast<volatile uint8_t *>(j.dst)) + j.dstStride * y;
+            memcpy(dstRow, rowBuf, rowBytes);
+        }
+    }
+    return dirtyRows;
+}
+
+static void parBlitWorkerLoop(void *param, wait_result_t) {
+    const uint32_t idx = (uint32_t)(uintptr_t)param;
+    ParWorkerSlot &slot = gParSlots[idx];
+    uint32_t seen = 0;
+    for (;;) {
+        uint32_t ep = __atomic_load_n(&gParEpoch, __ATOMIC_ACQUIRE);
+        if (ep == seen) {
+            for (uint32_t spin = 0; spin < 1000u && ep == seen; ++spin) {
+                __asm__ volatile("yield" ::: "memory");
+                ep = __atomic_load_n(&gParEpoch, __ATOMIC_ACQUIRE);
+            }
+            if (ep == seen) {
+                IOLockLock(gParLock);
+                for (;;) {
+                    __atomic_store_n(&slot.sleeping, 1u, __ATOMIC_SEQ_CST);
+                    ep = __atomic_load_n(&gParEpoch, __ATOMIC_SEQ_CST);
+                    if (ep != seen) {
+                        __atomic_store_n(&slot.sleeping, 0u, __ATOMIC_SEQ_CST);
+                        break;
+                    }
+                    IOLockSleep(gParLock, (void *)&gParEpoch, THREAD_UNINT);
+                    __atomic_store_n(&slot.sleeping, 0u, __ATOMIC_SEQ_CST);
+                }
+                IOLockUnlock(gParLock);
+            }
+        }
+        slot.dirtyOut = parBgraSteal(gParShared, slot.rowBuf);
+        seen = ep;
+        __atomic_fetch_add(&gParDoneCount, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+static void ensureParWorkers(void) {
+    if (gParWorkersInit) return;
+    gParWorkersInit = true;
+    if (!gParRowBufMain) gParRowBufMain = static_cast<uint32_t *>(IOMalloc(kParMaxDim * sizeof(uint32_t)));
+    if (!gParLock) gParLock = IOLockAlloc();
+    if (!gParRowBufMain || !gParLock) return;
+    uint32_t started = 0;
+    for (uint32_t i = 0; i < kParWorkers; ++i) {
+        gParSlots[i].rowBuf = static_cast<uint32_t *>(IOMalloc(kParMaxDim * sizeof(uint32_t)));
+        if (!gParSlots[i].rowBuf) break;
+        thread_t th = nullptr;
+        if (kernel_thread_start(parBlitWorkerLoop, reinterpret_cast<void *>(static_cast<uintptr_t>(i)), &th) == KERN_SUCCESS && th) {
+            thread_deallocate(th);
+            ++started;
+        } else {
+            break;
+        }
+    }
+    gParWorkerCount = started;
+    IOLog("TB375FC GopDisplay: 4-thread dirty-hashed stripe blit pool ready (main + %u workers)\n", started);
+}
+
+static bool tb375fc_parallel_bgra_blit(volatile void *dst, uint64_t dstLength, uint64_t dstStride,
+                                       const void *src, uint64_t srcLength, uint64_t srcStride,
+                                       uint32_t width, uint32_t height, uint32_t *outDirtyRows) {
+    if (!dst || !src || !width || !height || width > kParMaxDim || height > kParMaxDim) return false;
+    if (dstStride < (uint64_t)width * 4u || srcStride < (uint64_t)width * 4u) return false;
+    if (dstStride * (height - 1u) + (uint64_t)width * 4u > dstLength) return false;
+    if (srcStride * (height - 1u) + (uint64_t)width * 4u > srcLength) return false;
+    ensureParWorkers();
+    if (!gParRowBufMain) return false;
+    const bool forceFull = (gParFrameSeq < 4u) || (width != gParPrevW) || (height != gParPrevH);
+    gParPrevW = width;
+    gParPrevH = height;
+    gParFrameSeq++;
+    gParShared = { dst, dstStride, dstLength, src, srcStride, srcLength,
+                   gParPrevH1, gParPrevH2, width, height, 16u, forceFull };
+    __atomic_store_n(&gParNextRow, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gParDoneCount, 0u, __ATOMIC_RELAXED);
+    const uint32_t nWorkers = gParWorkerCount;
+    if (nWorkers > 0u && height >= 64u) {
+        const uint32_t nextEp = gParEpoch + 1u;
+        __atomic_store_n(&gParEpoch, nextEp, __ATOMIC_SEQ_CST);
+        bool anySleeping = false;
+        for (uint32_t i = 0; i < nWorkers; ++i) {
+            if (__atomic_load_n(&gParSlots[i].sleeping, __ATOMIC_SEQ_CST)) { anySleeping = true; break; }
+        }
+        if (anySleeping) {
+            IOLockLock(gParLock);
+            IOLockWakeup(gParLock, (void *)&gParEpoch, false);
+            IOLockUnlock(gParLock);
+        }
+        uint32_t d = parBgraSteal(gParShared, gParRowBufMain);
+        while (__atomic_load_n(&gParDoneCount, __ATOMIC_ACQUIRE) < nWorkers) {
+            __asm__ volatile("yield" ::: "memory");
+        }
+        for (uint32_t i = 0; i < nWorkers; ++i) d += gParSlots[i].dirtyOut;
+        if (outDirtyRows) *outDirtyRows = d;
+    } else {
+        uint32_t d = parBgraSteal(gParShared, gParRowBufMain);
+        if (outDirtyRows) *outDirtyRows = d;
+    }
+    return true;
+}
+} // namespace
+'''
+    text = text.replace(dcache_decl, dcache_decl + parallel_blitter, 1)
+
     dcache_call = 'flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);'
     if text.count(dcache_call) != 1:
         raise SystemExit('NativeLegacyDisplay.cpp flush_dcache64 call changed')
-    pixel_telemetry = (
-        'tb375fc_mali_wait_ws_idle(40000u);\n'
-        '        ' + dcache_call + '\n'
+    transfer_par = (
+        'tb375fc_mali_wait_ws_idle(120000u);\n'
         '        {\n'
-        '            static uint32_t s_blit_seq=0;\n'
-        '            uint32_t bseq=++s_blit_seq;\n'
-        '            if(bseq<=16u || (bseq%60u)==0u) {\n'
-        '                const uint8_t *sb=reinterpret_cast<const uint8_t *>(source->getVirtualAddress());\n'
-        '                uint32_t px0=0,menu=0,mid=0,rgb=0,nz_a=0;\n'
-        '                if(!half && source->getLength()>=4u && sourceStride>=4u) {\n'
-        '                    const uint32_t sw=(uint32_t)((surfW>0 && surfW<width)?surfW:(width?width:1u));\n'
-        '                    const uint32_t sh=(uint32_t)((surfH>0 && surfH<height)?surfH:(height?height:1u));\n'
-        '                    uint64_t o0=0;\n'
-        '                    uint64_t om=(uint64_t)(sh>16u?16u:0u)*sourceStride+(uint64_t)(sw/2u)*4u;\n'
-        '                    uint64_t oc=(uint64_t)(sh/2u)*sourceStride+(uint64_t)(sw/2u)*4u;\n'
-        '                    if(o0+4u<=source->getLength()) memcpy(&px0,sb+o0,4u);\n'
-        '                    if(om+4u<=source->getLength()) memcpy(&menu,sb+om,4u);\n'
-        '                    if(oc+4u<=source->getLength()) memcpy(&mid,sb+oc,4u);\n'
-        '                    for(uint32_t gy=0;gy<16u;++gy) {\n'
-        '                        uint32_t sy=(uint32_t)(((uint64_t)gy*sh)/16u);\n'
-        '                        for(uint32_t gx=0;gx<16u;++gx) {\n'
-        '                            uint32_t sx=(uint32_t)(((uint64_t)gx*sw)/16u);\n'
-        '                            uint64_t off=(uint64_t)sy*sourceStride+(uint64_t)sx*4u;\n'
-        '                            if(off+4u<=source->getLength()) {\n'
-        '                                uint32_t pv=0;memcpy(&pv,sb+off,4u);\n'
-        '                                if((pv&0x00ffffffu)!=0u) ++rgb;\n'
-        '                                if((pv&0xff000000u)!=0u) ++nz_a;\n'
+        '            static int s_par_off = -1;\n'
+        '            if (s_par_off < 0) { unsigned pv = 1; PE_parse_boot_argn("tb-par-blit", &pv, sizeof(pv)); s_par_off = (pv == 0); }\n'
+        '            if (!half && !s_par_off) {\n'
+        '                if (!native_legacy_prepare_scanout()) { OSSafeReleaseNULL(source); native_legacy_transfer_observed(kIOReturnNotReady, request, 0); return; }\n'
+        '                uint64_t copyStart; __asm__ volatile("isb\\n\\tmrs %0, cntpct_el0" : "=r"(copyStart));\n'
+        '                uint32_t dirtyRows = 0;\n'
+        '                if (!tb375fc_parallel_bgra_blit(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+        '                        bootMapping->getLength(), video.v_rowBytes,\n'
+        '                        reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+        '                        source->getLength(), sourceStride, width, height, &dirtyRows)) {\n'
+        '                    OSSafeReleaseNULL(source); native_legacy_transfer_observed(kIOReturnBadArgument, request, 0); return;\n'
+        '                }\n'
+        '                __asm__ volatile("dsb sy" ::: "memory");\n'
+        '                { uint64_t copyEnd; __asm__ volatile("isb\\n\\tmrs %0, cntpct_el0" : "=r"(copyEnd)); native_legacy_copy_timing_observed(copyEnd - copyStart, (uint64_t)dirtyRows * width * 4u); }\n'
+        '                {\n'
+        '                    static uint32_t s_blit_seq = 0;\n'
+        '                    uint32_t bseq = ++s_blit_seq;\n'
+        '                    if (bseq <= 16u || (bseq % 60u) == 0u) {\n'
+        '                        const uint8_t *sb = reinterpret_cast<const uint8_t *>(source->getVirtualAddress());\n'
+        '                        uint32_t px0=0,menu=0,mid=0,rgb=0,nz_a=0;\n'
+        '                        if (source->getLength()>=4u && sourceStride>=4u) {\n'
+        '                            const uint32_t sw=(uint32_t)((surfW>0 && surfW<width)?surfW:(width?width:1u));\n'
+        '                            const uint32_t sh=(uint32_t)((surfH>0 && surfH<height)?surfH:(height?height:1u));\n'
+        '                            uint64_t o0=0;\n'
+        '                            uint64_t om=(uint64_t)(sh>16u?16u:0u)*sourceStride+(uint64_t)(sw/2u)*4u;\n'
+        '                            uint64_t oc=(uint64_t)(sh/2u)*sourceStride+(uint64_t)(sw/2u)*4u;\n'
+        '                            if(o0+4u<=source->getLength()) memcpy(&px0,sb+o0,4u);\n'
+        '                            if(om+4u<=source->getLength()) memcpy(&menu,sb+om,4u);\n'
+        '                            if(oc+4u<=source->getLength()) memcpy(&mid,sb+oc,4u);\n'
+        '                            for(uint32_t gy=0;gy<16u;++gy) {\n'
+        '                                uint32_t sy=(uint32_t)(((uint64_t)gy*sh)/16u);\n'
+        '                                for(uint32_t gx=0;gx<16u;++gx) {\n'
+        '                                    uint32_t sx=(uint32_t)(((uint64_t)gx*sw)/16u);\n'
+        '                                    uint64_t off=(uint64_t)sy*sourceStride+(uint64_t)sx*4u;\n'
+        '                                    if(off+4u<=source->getLength()) {\n'
+        '                                        uint32_t pv=0; memcpy(&pv,sb+off,4u);\n'
+        '                                        if((pv&0x00ffffffu)!=0u) ++rgb;\n'
+        '                                        if((pv&0xff000000u)!=0u) ++nz_a;\n'
+        '                                    }\n'
+        '                                }\n'
         '                            }\n'
         '                        }\n'
+        '                        IOLog("TB375FC GopDisplay: blit #%u (%ux%u fmt=0x%x str=%llu half=0 full=%u dirty=%u/%u) raw px0=0x%08x menu=0x%08x mid=0x%08x rgb=%u/256 a=%u/256\\n",\n'
+        '                              bseq,width,height,format,(unsigned long long)sourceStride,(unsigned)nativeFull,dirtyRows,height,px0,menu,mid,rgb,nz_a);\n'
         '                    }\n'
         '                }\n'
-        '                IOLog("TB375FC GopDisplay: blit #%u (%ux%u fmt=0x%x str=%llu half=%u full=%u) raw px0=0x%08x menu=0x%08x mid=0x%08x rgb=%u/256 a=%u/256\\n",\n'
-        '                      bseq,width,height,format,(unsigned long long)sourceStride,(unsigned)half,(unsigned)nativeFull,px0,menu,mid,rgb,nz_a);\n'
+        '                shadowValid=false; OSSafeReleaseNULL(source); transferred=true;\n'
+        '                native_legacy_transfer_observed(kIOReturnSuccess, request, length);\n'
+        '                finishTransfer(request);\n'
+        '                return;\n'
         '            }\n'
-        '        }'
+        '        }\n'
+        '        ' + dcache_call + '\n'
     )
-    text = text.replace(dcache_call, pixel_telemetry, 1)
+    text = text.replace(dcache_call, transfer_par, 1)
 
     # On macOS 27.3 (26C5035r), IODisplay is abstract (alloc() returns NULL); fall back to concrete AppleDisplay.
     iodisp_alloc = 'OSObject *object=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)?OSMetaClass::allocClassWithName("IODisplay"):nullptr;'

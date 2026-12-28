@@ -78,6 +78,7 @@ def main():
     touch_inc = [device / "package/touch-m4", device / "package", *xnu_inc]
     boot_inc = [device / "package/macos-gop", *xnu_inc]
     mali_inc = [device / "package/mali-m5", device / "package", *xnu_inc]
+    wifi_inc = [device / "package/wireless", device / "package", *xnu_inc]
     gop_mod = load_helper("tb375fc_gop_defer", device / "scripts/build-tb375fc-macos-gop.py")
 
     objs: list[Path] = []
@@ -115,7 +116,12 @@ def main():
         compile_one(build_mod, cxx_rec, device / "package/mali-m5" / cppname, co, mali_inc)
         objs.append(co)
 
-    # 5. Desktop Bootstrap (starts en0 -> Display -> Touch + Mali GPU)
+    # 5. Onboard MT6897 ConnSys Wi-Fi 6 (MT6637 A-Die, gated by connsys= boot-arg)
+    cs_o = out / "Tb375fcConnSys.o"
+    compile_one(build_mod, cxx_rec, device / "package/wireless/Tb375fcConnSys.cpp", cs_o, wifi_inc)
+    objs.append(cs_o)
+
+    # 6. Desktop Bootstrap (starts en0 -> Display -> Touch + Mali GPU + ConnSys Wi-Fi)
     boot_o = out / "Tb375fcMacosBootstrap.o"
     compile_one(build_mod, cxx_rec, device / "package/macos-gop/Tb375fcMacosBootstrap.cpp", boot_o, boot_inc)
     objs.append(boot_o)

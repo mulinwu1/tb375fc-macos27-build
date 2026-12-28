@@ -12,6 +12,7 @@
 
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
 #include <kern/thread.h>
@@ -21,12 +22,21 @@
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/libkern.h>
 #include <mach/kmod.h>
+#include <net/kpi_interface.h>
 #include <pexpert/pexpert.h>
 #include <ptrauth.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/kpi_mbuf.h>
 
 #include "Tb375fcEthernetSlots.h"
+
+extern "C" {
+typedef int (*tb375fc_eth_tx_cb_t)(const uint8_t *frame, uint32_t len);
+void tb375fc_eth_register_tx(tb375fc_eth_tx_cb_t cb);
+int  tb375fc_eth_rx_deliver(const uint8_t *frame, uint32_t len);
+void tb375fc_eth_set_link(bool up, uint64_t speed_bps);
+}
 
 extern kmod_info_t g_kernel_kmod_info;
 
@@ -79,6 +89,9 @@ const OSMetaClass *gEthMeta;
 const volatile uint64_t *gLiveFamilyVtable;
 uint64_t gAdoptedVtable[TB710FU_ETH_SLOT_COUNT];
 Tb710fuEthObj *gActiveController;
+volatile tb375fc_eth_tx_cb_t gEthTxCb = nullptr;
+IOLock *gRxLock = nullptr;
+ifnet_t gEn0Ifp = nullptr;
 
 bool canonicalKernelVa(uintptr_t addr)
 {
@@ -116,6 +129,12 @@ void deriveBoardMac(uint8_t out[6])
     uint64_t seed = 0x5442373130465500ull; /* "TB710FU\0" fallback */
     IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
     if (chosen) {
+        OSData *wifiMac = OSDynamicCast(OSData, chosen->getProperty("mac-address-wifi0"));
+        if (wifiMac && wifiMac->getLength() == 6) {
+            memcpy(out, wifiMac->getBytesNoCopy(), 6);
+            chosen->release();
+            return;
+        }
         OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
         if (id && id->getLength() >= sizeof(seed)) {
             uint64_t chip = 0;
@@ -175,6 +194,17 @@ IOReturn eth_disable(void *self, void *)
 uint32_t eth_outputPacket(void *self, void *mbuf, void *)
 {
     if (mbuf) {
+        tb375fc_eth_tx_cb_t cb = gEthTxCb;
+        if (cb) {
+            mbuf_t m = reinterpret_cast<mbuf_t>(mbuf);
+            size_t pkt_len = mbuf_pkthdr_len(m);
+            if (pkt_len >= 14 && pkt_len <= 1600) {
+                uint8_t buf[1600];
+                if (mbuf_copydata(m, 0, pkt_len, buf) == 0) {
+                    (void)cb(buf, static_cast<uint32_t>(pkt_len));
+                }
+            }
+        }
         typedef void (*FreePktFn)(void *, void *, uint32_t);
         FreePktFn freePkt = familySlot<FreePktFn>(kSlotFreePacket);
         freePkt(self, mbuf, 0);
@@ -387,12 +417,72 @@ void ethernetWorker(void *, wait_result_t)
         return;
     }
     svc->registerService();
+    if (!gRxLock) {
+        gRxLock = IOLockAlloc();
+    }
     gActiveController = obj;
     printf("TB375FC Ethernet: registered en0 controller (%p)\n", (void *)obj);
     thread_terminate(current_thread());
 }
 
 }  // namespace
+
+extern "C" void tb375fc_eth_register_tx(tb375fc_eth_tx_cb_t cb)
+{
+    gEthTxCb = cb;
+}
+
+extern "C" int tb375fc_eth_rx_deliver(const uint8_t *frame, uint32_t len)
+{
+    if (!gActiveController || !frame || len < 14u || len > 1600u) {
+        return -1;
+    }
+    if (!gRxLock) {
+        return -2;
+    }
+    IOLockLock(gRxLock);
+    if (!gEn0Ifp) {
+        if (ifnet_find_by_name("en0", &gEn0Ifp) != 0 || !gEn0Ifp) {
+            IOLockUnlock(gRxLock);
+            return -3;
+        }
+    }
+    unsigned int maxchunks = 1;
+    mbuf_t m = nullptr;
+    if (mbuf_allocpacket(MBUF_DONTWAIT, len, &maxchunks, &m) != 0 || !m) {
+        IOLockUnlock(gRxLock);
+        return -4;
+    }
+    void *dst = mbuf_data(m);
+    if (!dst) {
+        mbuf_freem(m);
+        IOLockUnlock(gRxLock);
+        return -5;
+    }
+    memcpy(dst, frame, len);
+    mbuf_setlen(m, len);
+    mbuf_pkthdr_setlen(m, len);
+    mbuf_pkthdr_setrcvif(m, gEn0Ifp);
+    errno_t rc = ifnet_input(gEn0Ifp, m, nullptr);
+    IOLockUnlock(gRxLock);
+    return (rc == 0) ? 0 : -6;
+}
+
+extern "C" void tb375fc_eth_set_link(bool up, uint64_t speed_bps)
+{
+    Tb710fuEthObj *obj = gActiveController;
+    if (!obj || !gLiveFamilyVtable) {
+        return;
+    }
+    typedef bool (*SetLinkFn)(void *, uint32_t, const void *, uint64_t, void *);
+    SetLinkFn setLink = familySlot<SetLinkFn>(kSlotSetLinkStatus);
+    if (up) {
+        setLink(obj, kIONetworkLinkValid | kIONetworkLinkActive, nullptr,
+                speed_bps ? speed_bps : 1000000000ULL, nullptr);
+    } else {
+        setLink(obj, kIONetworkLinkValid, nullptr, 0ULL, nullptr);
+    }
+}
 
 extern "C" void tb375fc_ethernet_probe(void)
 {
