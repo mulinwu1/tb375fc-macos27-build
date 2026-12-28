@@ -222,9 +222,9 @@ static void trimLine(char *s) {
 }
 
 static void autoConnectWifiFromConfig(void) {
-    FILE *fp = fopen("/Library/GPUBundles/tb375fc-wifi.conf", "r");
+    FILE *fp = fopen("/private/var/ngpu/GPUBundles/tb375fc-wifi.conf", "r");
     if (!fp) {
-        maliKernelLog("[tb375fc-wifi] no /Library/GPUBundles/tb375fc-wifi.conf");
+        maliKernelLog("[tb375fc-wifi] no /private/var/ngpu/GPUBundles/tb375fc-wifi.conf");
         return;
     }
     char ssid[128] = {};
@@ -236,7 +236,7 @@ static void autoConnectWifiFromConfig(void) {
         maliKernelLog("[tb375fc-wifi] empty SSID in config");
         return;
     }
-    const char *ctl = "/Library/GPUBundles/tb375fc-connsys-ctl";
+    const char *ctl = "/private/var/ngpu/GPUBundles/tb375fc-connsys-ctl";
     const char *upArgv[] = { ctl, "wifi-up", nullptr };
     const int up_rc = spawnCmd(upArgv);
     int join_rc = -1;
