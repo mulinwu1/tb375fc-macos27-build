@@ -177,12 +177,10 @@ find_all_predecessors(const bi_context *ctx, bi_block *b, BITSET_WORD *out)
         "         bi_spill_ssa(ctx, ssa_target);"
     )
     old_ra2 = (
-        "   /* Try with reduced register pressure to improve thread count */\n"
-        "   if (ctx->arch >= 7) {"
+        "   if (ctx->arch >= 7 && (register_demand == 0 || register_demand <= 32)) {"
     )
     new_ra2 = (
-        "   /* Try with reduced register pressure to improve thread count */\n"
-        "   if (ctx->arch >= 7 && spill_count == 0) {"
+        "   if (ctx->arch >= 7 && spill_count == 0 && (register_demand == 0 || register_demand <= 32)) {"
     )
     patched_bi_ra = False
     if old_ra1 in ra_src:
