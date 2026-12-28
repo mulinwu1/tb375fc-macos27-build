@@ -165,6 +165,44 @@ find_all_predecessors(const bi_context *ctx, bi_block *b, BITSET_WORD *out)
     else:
         raise AssertionError("find_all_predecessors() target string not found in bifrost_compile.c")
 
+    # v15: Leave 12 registers of SSA spill headroom for Valhall EVEN_BITS_MASK pair alignment
+    # and skip the doomed 32-reg LCRA attempt when the shader has already spilled. In v14,
+    # bi_spill_ssa(ctx, 64) left 0 headroom and triggered 200+ single-register LCRA spill
+    # rebuilds (5.5 min + 8 min = 13.5 min CPU stall inside WindowServer).
+    bi_ra = mesa_src / "src/panfrost/compiler/bifrost/bi_ra.c"
+    ra_src = bi_ra.read_text()
+    old_ra1 = "         bi_spill_ssa(ctx, regs_to_use);"
+    new_ra1 = (
+        "         unsigned ssa_target = (regs_to_use >= 32) ? (regs_to_use - 12) : regs_to_use;\n"
+        "         bi_spill_ssa(ctx, ssa_target);"
+    )
+    old_ra2 = (
+        "   /* Try with reduced register pressure to improve thread count */\n"
+        "   if (ctx->arch >= 7) {"
+    )
+    new_ra2 = (
+        "   /* Try with reduced register pressure to improve thread count */\n"
+        "   if (ctx->arch >= 7 && spill_count == 0) {"
+    )
+    patched_bi_ra = False
+    if old_ra1 in ra_src:
+        assert ra_src.count(old_ra1) == 1, "Expected exactly 1 bi_spill_ssa() match"
+        ra_src = ra_src.replace(old_ra1, new_ra1, 1)
+        patched_bi_ra = True
+    elif new_ra1 not in ra_src:
+        raise AssertionError("bi_spill_ssa() target string not found in bi_ra.c")
+    if old_ra2 in ra_src:
+        assert ra_src.count(old_ra2) == 1, "Expected exactly 1 32-reg LCRA guard match"
+        ra_src = ra_src.replace(old_ra2, new_ra2, 1)
+        patched_bi_ra = True
+    elif new_ra2 not in ra_src:
+        raise AssertionError("32-reg LCRA guard target string not found in bi_ra.c")
+    if patched_bi_ra:
+        bi_ra.write_text(ra_src)
+        print("[1/5] Patched bi_ra.c: SSA spill headroom (regs-12) + skip 32-reg LCRA when spilled", flush=True)
+    else:
+        print("[1/5] bi_ra.c already patched", flush=True)
+
     # Stub out mesa_clc / vtn_bindgen2 / panfrost_compile so meson setup succeeds without host LLVM-CLC
     # (our 16 static compiler/lib targets never invoke them!)
     # Create stub_bin, cross file, and env before checking cached static libs so an incremental
@@ -205,7 +243,7 @@ find_all_predecessors(const bi_context *ctx, bi_block *b, BITSET_WORD *out)
     env.update(CC=clang, CXX=clangxx, CFLAGS="", CXXFLAGS="", CPPFLAGS="", LDFLAGS="")
 
     if all((mesa_build / t).is_file() for t in MESA_TARGETS):
-        if patched_fap and (mesa_build / "build.ninja").is_file():
+        if (patched_fap or patched_bi_ra) and (mesa_build / "build.ninja").is_file():
             print("[1/5] Mesa static libs cached — incrementally rebuilding libpanfrost_bifrost.a", flush=True)
             try:
                 run(["ninja", "-C", mesa_build, "-j", str(os.cpu_count() or 4), "src/panfrost/compiler/bifrost/libpanfrost_bifrost.a"], env=env)
