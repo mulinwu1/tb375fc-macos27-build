@@ -193,6 +193,23 @@ static void *wsSpinSampler(void *) {
 
 } // namespace
 
+static void clearAutoLoginScreenLocked(const char *when) {
+    CFPreferencesSetValue(CFSTR("autoLoginUserScreenLocked"), kCFBooleanFalse,
+                          CFSTR("com.apple.loginwindow"), kCFPreferencesAnyUser, kCFPreferencesCurrentHost);
+    const Boolean ok = CFPreferencesSynchronize(CFSTR("com.apple.loginwindow"),
+                                                kCFPreferencesAnyUser, kCFPreferencesCurrentHost);
+    maliKernelLog("[tb375fc-lw] cleared autoLoginUserScreenLocked (%s, sync=%d)", when, ok ? 1 : 0);
+}
+
+static void *lwClearAutoLockThread(void *) {
+    static const unsigned kDelays[] = { 3, 5, 12 }; // cumulative: 3s, 8s, 20s
+    for (unsigned d : kDelays) {
+        sleep(d);
+        clearAutoLoginScreenLocked("delayed");
+    }
+    return nullptr;
+}
+
 extern "C" void nativeMaliLogLine(const char *msg);
 extern "C" void nativeMaliLogLine(const char *msg) {
     if (msg && msg[0]) maliKernelLog("%s", msg);
@@ -211,6 +228,16 @@ __attribute__((constructor)) static void tb375fcMacos27CaEnvInit(void) {
     CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
 
     const char *prog = getprogname();
+    if (prog && strcmp(prog, "loginwindow") == 0) {
+        clearAutoLoginScreenLocked("ctor");
+        pthread_t th;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        (void)pthread_create(&th, &attr, lwClearAutoLockThread, nullptr);
+        pthread_attr_destroy(&attr);
+        return;
+    }
     if (!prog || strcmp(prog, "WindowServer") != 0) return;
 
     maliKernelLog("[nm-mali-v2] macos27 bundle ctor pid=%d proc=%s afbcSwap=%s", (int)getpid(), prog,

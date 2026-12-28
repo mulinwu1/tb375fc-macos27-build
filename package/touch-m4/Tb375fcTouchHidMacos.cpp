@@ -116,6 +116,180 @@ static bool                gHasRelLastPos = false;
 static int32_t             gRelLastX = 1472;
 static int32_t             gRelLastY = 920;
 
+/* MacBook-style smooth relative trackpad state (touch-rel=1). */
+static uint8_t             gRelMode = 0u;           /* 0=idle, 1=1-finger, 2=2-finger */
+static int32_t             gRelDownX = 0;
+static int32_t             gRelDownY = 0;
+static uint64_t            gRelDownMs = 0ULL;
+static int32_t             gRelMaxTravel = 0;
+static bool                gRelDragHeld = false;
+static uint64_t            gRelLastTapUpMs = 0ULL;
+static int32_t             gRelRemX = 0;
+static int32_t             gRelRemY = 0;
+static int32_t             gRelTwoStartY = 0;
+static int32_t             gRelTwoLastY = 0;
+static uint64_t            gRelTwoStartMs = 0ULL;
+static bool                gRelTwoMoved = false;
+static int32_t             gRelTwoScrollAccum = 0;
+
+static void reset_rel_trackpad_state(void)
+{
+    gHasRelLastPos = false;
+    gRelMode = 0u;
+    gRelDownX = 0;
+    gRelDownY = 0;
+    gRelDownMs = 0ULL;
+    gRelMaxTravel = 0;
+    gRelDragHeld = false;
+    gRelLastTapUpMs = 0ULL;
+    gRelRemX = 0;
+    gRelRemY = 0;
+    gRelTwoStartY = 0;
+    gRelTwoLastY = 0;
+    gRelTwoStartMs = 0ULL;
+    gRelTwoMoved = false;
+    gRelTwoScrollAccum = 0;
+}
+
+static IOReturn handle_relative_trackpad_frame(const nvt_frame_t *frame, uint16_t mask)
+{
+    (void)mask;
+    if (!frame || !frame->checksum_ok || frame->esd_reset_req) {
+        return kIOReturnSuccess;
+    }
+    IOService *drv = gTouchEventDriver;
+    if (!drv || !gSvcDispatchRelPtrFn) return kIOReturnNotReady;
+
+    uint64_t ts = 0;
+    clock_get_uptime(&ts);
+    const uint64_t now_ms = now_uptime_ms();
+
+    if (frame->contact_count == 0u) {
+        if (gRelMode == 1u) {
+            if (gRelDragHeld) {
+                gSvcDispatchRelPtrFn(drv, ts, 0, 0, 0u, 0x100u);
+                gRelDragHeld = false;
+            } else if (now_ms >= gRelDownMs && (now_ms - gRelDownMs) <= 280u && gRelMaxTravel <= 28) {
+                gSvcDispatchRelPtrFn(drv, ts, 0, 0, 1u, 0x100u);
+                IOSleep(20);
+                clock_get_uptime(&ts);
+                gSvcDispatchRelPtrFn(drv, ts, 0, 0, 0u, 0x100u);
+                gRelLastTapUpMs = now_ms;
+            }
+        } else if (gRelMode == 2u) {
+            if (!gRelTwoMoved && now_ms >= gRelTwoStartMs && (now_ms - gRelTwoStartMs) <= 300u) {
+                gSvcDispatchRelPtrFn(drv, ts, 0, 0, 2u, 0x100u);
+                IOSleep(20);
+                clock_get_uptime(&ts);
+                gSvcDispatchRelPtrFn(drv, ts, 0, 0, 0u, 0x100u);
+            }
+        }
+        gRelMode = 0u;
+        gHasRelLastPos = false;
+        gRelRemX = 0;
+        gRelRemY = 0;
+        gRelDragHeld = false;
+        gRelTwoMoved = false;
+        gRelTwoScrollAccum = 0;
+        gPrevDispatchedButtons = 0u;
+        return kIOReturnSuccess;
+    }
+
+    if (frame->contact_count == 1u) {
+        if (gRelMode == 2u) {
+            /* Ignore remaining single finger after 2-finger gesture until full lift. */
+            return kIOReturnSuccess;
+        }
+        int32_t x = (int32_t)frame->contacts[0].disp_x;
+        int32_t y = (int32_t)frame->contacts[0].disp_y;
+        if (x < 0) x = 0;
+        if (x > 2943) x = 2943;
+        if (y < 0) y = 0;
+        if (y > 1839) y = 1839;
+
+        if (gRelMode == 0u) {
+            gRelMode = 1u;
+            gRelDownX = x;
+            gRelDownY = y;
+            gRelLastX = x;
+            gRelLastY = y;
+            gRelDownMs = now_ms;
+            gRelMaxTravel = 0;
+            gHasRelLastPos = true;
+            gRelRemX = 0;
+            gRelRemY = 0;
+            if (gRelLastTapUpMs != 0ULL && now_ms >= gRelLastTapUpMs && (now_ms - gRelLastTapUpMs) <= 320u) {
+                gRelDragHeld = true;
+                gPrevDispatchedButtons = 1u;
+                gSvcDispatchRelPtrFn(drv, ts, 0, 0, 1u, 0x100u);
+            }
+            return kIOReturnSuccess;
+        }
+
+        const int32_t raw_dx = x - gRelLastX;
+        const int32_t raw_dy = y - gRelLastY;
+        gRelLastX = x;
+        gRelLastY = y;
+
+        int32_t tx = x - gRelDownX;
+        int32_t ty = y - gRelDownY;
+        if (tx < 0) tx = -tx;
+        if (ty < 0) ty = -ty;
+        const int32_t travel = (tx > ty) ? tx : ty;
+        if (travel > gRelMaxTravel) gRelMaxTravel = travel;
+
+        /* 1:1 physical 2944x1840 -> logical 1472x920 scaling with sub-pixel remainder. */
+        const int32_t sx = raw_dx + gRelRemX;
+        const int32_t sy = raw_dy + gRelRemY;
+        const int32_t dx = sx / 2;
+        const int32_t dy = sy / 2;
+        gRelRemX = sx % 2;
+        gRelRemY = sy % 2;
+
+        if (dx != 0 || dy != 0) {
+            const uint32_t btns = gRelDragHeld ? 1u : 0u;
+            gPrevDispatchedButtons = btns;
+            gSvcDispatchRelPtrFn(drv, ts, dx, dy, btns, 0x100u);
+        }
+        return kIOReturnSuccess;
+    }
+
+    /* >= 2 fingers: smooth scroll or 2-finger tap right-click. */
+    const int32_t avg_y = ((int32_t)frame->contacts[0].disp_y + (int32_t)frame->contacts[1].disp_y) / 2;
+    if (gRelMode != 2u) {
+        if (gRelDragHeld) {
+            gSvcDispatchRelPtrFn(drv, ts, 0, 0, 0u, 0x100u);
+            gRelDragHeld = false;
+            gPrevDispatchedButtons = 0u;
+        }
+        gRelMode = 2u;
+        gRelTwoStartY = avg_y;
+        gRelTwoLastY = avg_y;
+        gRelTwoStartMs = now_ms;
+        gRelTwoMoved = false;
+        gRelTwoScrollAccum = 0;
+        return kIOReturnSuccess;
+    }
+
+    const int32_t dy = avg_y - gRelTwoLastY;
+    gRelTwoLastY = avg_y;
+    int32_t total_dy = avg_y - gRelTwoStartY;
+    if (total_dy < 0) total_dy = -total_dy;
+    if (total_dy > 24) gRelTwoMoved = true;
+
+    gRelTwoScrollAccum += dy;
+    int32_t notches = gRelTwoScrollAccum / 18;
+    if (notches != 0) {
+        gRelTwoScrollAccum -= notches * 18;
+        if (notches > 15) notches = 15;
+        if (notches < -15) notches = -15;
+        if (gSvcDispatchScrollFn) {
+            gSvcDispatchScrollFn(drv, ts, notches, 0, 0, 0u);
+        }
+    }
+    return kIOReturnSuccess;
+}
+
 static bool is_kernel_pointer(const void *p)
 {
     uintptr_t addr = (uintptr_t)p;
@@ -344,6 +518,7 @@ IOService *tb375fc_touch_hid_allocate(void)
     gPtrStateInited = true;
     gDownSentMs = 0ULL;
     gPrevDispatchedButtons = 0u;
+    reset_rel_trackpad_state();
     IOLog("Tb375fcTouchHidMacos: allocated & adopted %u IOHIDDevice slots (size=0x%x slide=0x%llx abs=%d disp=%d scr=%d rel=%u)\n",
           TB710FU_HID_VTABLE_SLOTS, hidMeta->getClassSize(), (unsigned long long)slide,
           gAbsPtrEventFn ? 1 : 0, gDrvDispatchEventFn ? 1 : 0,
@@ -395,6 +570,10 @@ IOReturn tb375fc_touch_hid_send_frame(const nvt_frame_t *frame, uint16_t *active
         if (!gTouchEventDriver) return kIOReturnNotReady;
     }
 
+    if (gUseRelativeFallback != 0u && gSvcDispatchRelPtrFn) {
+        return handle_relative_trackpad_frame(frame, mask);
+    }
+
     const uint8_t prev_btn = gPtrState.last_buttons;
     nvt_hid_pointer_report_t reps[2];
     const int nrep = nvt_pointer_update(&gPtrState, frame, now_uptime_ms(), reps);
@@ -439,7 +618,7 @@ IOReturn tb375fc_touch_hid_release_all(void)
     nvt_pointer_init(&gPtrState);
     gPtrStateInited = true;
     gDownSentMs = 0ULL;
-    gHasRelLastPos = false;
+    reset_rel_trackpad_state();
     return rc;
 }
 
