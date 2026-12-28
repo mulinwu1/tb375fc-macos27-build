@@ -151,6 +151,8 @@ static void reset_rel_trackpad_state(void)
     gRelTwoScrollAccum = 0;
 }
 
+static uint64_t now_uptime_ms(void);
+
 static IOReturn handle_relative_trackpad_frame(const nvt_frame_t *frame, uint16_t mask)
 {
     (void)mask;
