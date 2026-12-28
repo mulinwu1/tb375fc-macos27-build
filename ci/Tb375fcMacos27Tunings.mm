@@ -205,14 +205,78 @@ static void clearAutoLoginScreenLocked(const char *when) {
     maliKernelLog("[tb375fc-lw] cleared autoLoginUserScreenLocked (%s, sync=%d)", when, ok ? 1 : 0);
 }
 
-static int spawnLaunchctlLoad(const char *plistPath) {
-    const char *argv[] = { "/bin/launchctl", "load", "-w", plistPath, nullptr };
+static int spawnCmd(const char *const argv[]) {
     pid_t pid = 0;
     int sr = posix_spawn(&pid, argv[0], nullptr, nullptr, const_cast<char *const *>(argv), environ);
     if (sr != 0) return -sr;
     int status = 0;
     if (waitpid(pid, &status, 0) < 0) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -2;
+}
+
+static void trimLine(char *s) {
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r' || s[len - 1] == ' ' || s[len - 1] == '\t')) {
+        s[--len] = '\0';
+    }
+}
+
+static void autoConnectWifiFromConfig(void) {
+    FILE *fp = fopen("/Library/GPUBundles/tb375fc-wifi.conf", "r");
+    if (!fp) {
+        maliKernelLog("[tb375fc-wifi] no /Library/GPUBundles/tb375fc-wifi.conf");
+        return;
+    }
+    char ssid[128] = {};
+    char pass[128] = {};
+    if (fgets(ssid, sizeof(ssid), fp)) trimLine(ssid);
+    if (fgets(pass, sizeof(pass), fp)) trimLine(pass);
+    fclose(fp);
+    if (!ssid[0]) {
+        maliKernelLog("[tb375fc-wifi] empty SSID in config");
+        return;
+    }
+    const char *ctl = "/Library/GPUBundles/tb375fc-connsys-ctl";
+    const char *upArgv[] = { ctl, "wifi-up", nullptr };
+    const int up_rc = spawnCmd(upArgv);
+    int join_rc = -1;
+    if (up_rc == 0) {
+        sleep(1);
+        if (pass[0]) {
+            const char *joinArgv[] = { ctl, "wifi-join", ssid, pass, nullptr };
+            join_rc = spawnCmd(joinArgv);
+        } else {
+            const char *joinArgv[] = { ctl, "wifi-join", ssid, nullptr };
+            join_rc = spawnCmd(joinArgv);
+        }
+    }
+    int dhcp_rc = -1;
+    if (join_rc == 0) {
+        sleep(1);
+        const char *dhcpArgv[] = { "/usr/sbin/ipconfig", "set", "en0", "DHCP", nullptr };
+        dhcp_rc = spawnCmd(dhcpArgv);
+    }
+    maliKernelLog("[tb375fc-wifi] up=%d join=%d dhcp=%d", up_rc, join_rc, dhcp_rc);
+}
+
+static void configureChineseAndRemote(void) {
+    const char *sysLang[] = { "/usr/bin/defaults", "write", "/Library/Preferences/.GlobalPreferences", "AppleLanguages", "-array", "zh-Hans-CN", "en", nullptr };
+    const char *sysLoc[]  = { "/usr/bin/defaults", "write", "/Library/Preferences/.GlobalPreferences", "AppleLocale", "zh_CN", nullptr };
+    const char *usrLang[] = { "/usr/bin/defaults", "write", "/Users/tb375fc/Library/Preferences/.GlobalPreferences", "AppleLanguages", "-array", "zh-Hans-CN", "en", nullptr };
+    const char *usrLoc[]  = { "/usr/bin/defaults", "write", "/Users/tb375fc/Library/Preferences/.GlobalPreferences", "AppleLocale", "zh_CN", nullptr };
+    const int l1 = spawnCmd(sysLang);
+    const int l2 = spawnCmd(sysLoc);
+    const int l3 = spawnCmd(usrLang);
+    const int l4 = spawnCmd(usrLoc);
+    maliKernelLog("[tb375fc-locale] zh-Hans-CN sys=(%d,%d) usr=(%d,%d)", l1, l2, l3, l4);
+
+    const char *sshLoad[] = { "/bin/launchctl", "load", "-w", "/System/Library/LaunchDaemons/ssh.plist", nullptr };
+    const char *vncLoad[] = { "/bin/launchctl", "load", "-w", "/System/Library/LaunchDaemons/com.apple.screensharing.plist", nullptr };
+    const int ssh_rc = spawnCmd(sshLoad);
+    const int vnc_rc = spawnCmd(vncLoad);
+    maliKernelLog("[tb375fc-remote] ssh_rc=%d vnc_rc=%d", ssh_rc, vnc_rc);
+
+    autoConnectWifiFromConfig();
 }
 
 static void *lwClearAutoLockThread(void *) {
@@ -223,9 +287,7 @@ static void *lwClearAutoLockThread(void *) {
         clearAutoLoginScreenLocked("delayed");
         if (!remoteEnabled && idx == 1) {
             remoteEnabled = true;
-            const int ssh_rc = spawnLaunchctlLoad("/System/Library/LaunchDaemons/ssh.plist");
-            const int vnc_rc = spawnLaunchctlLoad("/System/Library/LaunchDaemons/com.apple.screensharing.plist");
-            maliKernelLog("[tb375fc-remote] ssh_rc=%d vnc_rc=%d", ssh_rc, vnc_rc);
+            configureChineseAndRemote();
         }
     }
     return nullptr;
