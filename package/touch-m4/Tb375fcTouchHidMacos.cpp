@@ -398,7 +398,10 @@ IOReturn tb375fc_touch_hid_send_frame(const nvt_frame_t *frame, uint16_t *active
     const uint8_t prev_btn = gPtrState.last_buttons;
     nvt_hid_pointer_report_t reps[2];
     const int nrep = nvt_pointer_update(&gPtrState, frame, now_uptime_ms(), reps);
-    if (nrep <= 0) return kIOReturnSuccess;
+    if (nrep <= 0) {
+        if (mask == 0u) gHasRelLastPos = false;
+        return kIOReturnSuccess;
+    }
 
     if (nrep == 2) {
         /* Space paired reports (hover->leftDown or rightDown->rightUp) by 12ms so
@@ -409,6 +412,7 @@ IOReturn tb375fc_touch_hid_send_frame(const nvt_frame_t *frame, uint16_t *active
         if (reps[1].buttons == 0x01u) {
             gDownSentMs = now_uptime_ms();
         }
+        if (mask == 0u) gHasRelLastPos = false;
         return (rc1 == kIOReturnSuccess) ? rc0 : rc1;
     }
 
@@ -420,7 +424,9 @@ IOReturn tb375fc_touch_hid_send_frame(const nvt_frame_t *frame, uint16_t *active
         }
         gDownSentMs = 0ULL;
     }
-    return dispatch_pointer_report(&reps[0]);
+    IOReturn rc = dispatch_pointer_report(&reps[0]);
+    if (mask == 0u) gHasRelLastPos = false;
+    return rc;
 }
 
 IOReturn tb375fc_touch_hid_release_all(void)

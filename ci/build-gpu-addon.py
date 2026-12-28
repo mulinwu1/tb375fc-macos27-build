@@ -255,6 +255,22 @@ find_all_predecessors(const bi_context *ctx, bi_block *b, BITSET_WORD *out)
 
 def build_air_to_valhall(nm_dir: Path, mesa_src: Path, mesa_build: Path, out_dir: Path, sdk: str, clangxx: str, ar: str, target_triple: str) -> Path:
     air_dir = nm_dir / "air-to-valhall"
+    # v14: Skip NOSSARA r<=32 retry when the shader already spills to TLS at 64 regs
+    # (e.g. fixed_frag_lph_cpf with pvt=7008B). Legacy lcra_add_node_interference burned
+    # 72 minutes of 100% CPU inside WindowServer on two consecutive compiles.
+    vp_cpp = air_dir / "src/valhall_pipeline.cpp"
+    vp_src = vp_cpp.read_text()
+    old_retry = "        if (info.work_reg_count > 32u) {"
+    new_retry = "        if (info.work_reg_count > 32u && info.tls_size == 0u) {"
+    if old_retry in vp_src:
+        assert vp_src.count(old_retry) == 1, "Expected exactly 1 valhall_pipeline.cpp retry guard"
+        vp_cpp.write_text(vp_src.replace(old_retry, new_retry, 1))
+        print("[2/5] Patched valhall_pipeline.cpp: skip NOSSARA r<=32 retry when tls_size > 0", flush=True)
+    elif new_retry in vp_src:
+        print("[2/5] valhall_pipeline.cpp retry guard already patched", flush=True)
+    else:
+        raise AssertionError("valhall_pipeline.cpp retry guard target string not found")
+
     obj_dir = out_dir / "air-objs"
     obj_dir.mkdir(parents=True, exist_ok=True)
     incs = [
@@ -633,6 +649,73 @@ def patch_nativemali_v2_for_macos(text: str) -> str:
         "    }\n"
         "#endif",
         "singleton_and_init_log",
+    )
+
+    # 9. v14: Do NOT permanently quarantine WindowServer direct ranges or shadow IOSurface roots
+    #    on fence timeout — kernel terminates wedged WS CSG[0] before returning kIOReturnTimeout,
+    #    so GPU DMA is idle. Permanent quarantine caused every subsequent desktop/wallpaper/menubar
+    #    CB to fail immediately with wrc=-6.
+    text = replace_exact(
+        text,
+        "        if (_inFlightDirectLeases[i].leaseId == leaseId) {\n"
+        "            if (!fenceRetired) {",
+        "        if (_inFlightDirectLeases[i].leaseId == leaseId) {\n"
+        "            if (!fenceRetired && !nm_v2_is_backboardd_process()) {",
+        "ws_no_direct_lease_quarantine",
+    )
+    text = replace_exact(
+        text,
+        "- (void)_markShadowRootsFaulted:(NSArray<NMV2IoSurfaceShadowRoot *> *)roots {\n"
+        "    if (!roots || roots.count == 0 || !_shadowCond) return;\n"
+        "    [_shadowCond lock];\n"
+        "    for (NMV2IoSurfaceShadowRoot *r in roots) {\n"
+        "        if (!r) continue;\n"
+        "        r->_faulted = YES;\n"
+        "        r->_state = NMV2IoSurfaceShadowRootStateFaulted;\n"
+        "        r->_shadowHasValidData = NO;\n"
+        "        r->_pendingWriteback = NO;\n"
+        "        r->_reserved = NO;\n"
+        "        [_liveShadowRoots removeObjectIdenticalTo:r];\n"
+        "    }\n"
+        "    _liveShadowRootCount.store((uint32_t)_liveShadowRoots.count, std::memory_order_release);\n"
+        "    [_shadowCond broadcast];\n"
+        "    [_shadowCond unlock];\n"
+        "\n"
+        "    // Quarantine unretired shadow roots until backend close so live GPU DMA can never UAF!\n"
+        "    NMV2_LOCK(self) {\n"
+        "        [_timedOutRetained addObjectsFromArray:roots];\n"
+        "    }\n"
+        "}",
+        "- (void)_markShadowRootsFaulted:(NSArray<NMV2IoSurfaceShadowRoot *> *)roots {\n"
+        "    if (!roots || roots.count == 0 || !_shadowCond) return;\n"
+        "    const BOOL isWs = nm_v2_is_backboardd_process();\n"
+        "    [_shadowCond lock];\n"
+        "    for (NMV2IoSurfaceShadowRoot *r in roots) {\n"
+        "        if (!r) continue;\n"
+        "        if (!isWs) {\n"
+        "            r->_faulted = YES;\n"
+        "            r->_state = NMV2IoSurfaceShadowRootStateFaulted;\n"
+        "        }\n"
+        "        r->_shadowHasValidData = NO;\n"
+        "        r->_pendingWriteback = NO;\n"
+        "        r->_reserved = NO;\n"
+        "        if (!isWs) {\n"
+        "            [_liveShadowRoots removeObjectIdenticalTo:r];\n"
+        "        }\n"
+        "    }\n"
+        "    _liveShadowRootCount.store((uint32_t)_liveShadowRoots.count, std::memory_order_release);\n"
+        "    [_shadowCond broadcast];\n"
+        "    [_shadowCond unlock];\n"
+        "\n"
+        "    // Quarantine unretired shadow roots until backend close so live GPU DMA can never UAF!\n"
+        "    // For WindowServer, kernel driver terminates wedged CSG[0] before returning timeout.\n"
+        "    if (!isWs) {\n"
+        "        NMV2_LOCK(self) {\n"
+        "            [_timedOutRetained addObjectsFromArray:roots];\n"
+        "        }\n"
+        "    }\n"
+        "}",
+        "ws_no_shadow_root_quarantine",
     )
 
     # Verify only the 10 true OS/SDK TARGET_OS_IPHONE preprocessor directives remain.

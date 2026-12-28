@@ -3926,7 +3926,8 @@ IOReturn Tb375fcMaliUserClient::externalMethod(uint32_t selector, IOExternalMeth
             absolutetime_to_nanoseconds(t0, &ns0);
             fwStartNs = ns0;
             fwStartCyc = readGpuCycles();
-            uint64_t capNs = (in->timeout_ns > 5000000000ULL) ? 5000000000ULL : in->timeout_ns;
+            const uint64_t maxWaitNs = fIsWindowServer ? 15000000000ULL : 5000000000ULL;
+            uint64_t capNs = (in->timeout_ns > maxWaitNs) ? maxWaitNs : in->timeout_ns;
             const uint64_t deadlineNs = ns0 + capNs;
 
             /* Brief 150us spin for tiny submits, then non-coalesced 200us timer waits
@@ -4152,6 +4153,17 @@ IOReturn Tb375fcMaliUserClient::externalMethod(uint32_t selector, IOExternalMeth
                     }
                     IOLockUnlock(gMali.schedLock);
                 }
+            } else if (anyFault || allSyncWaitIdle || csgEpCur != 0u) {
+                /* v14: Terminate a wedged WindowServer CSG after 15s timeout so it cannot starve
+                 * ControlCenter/loginwindow/Finder and its DMA is stopped before returning timeout. */
+                IOLockLock(gMali.schedLock);
+                if (gMali.slots[csgSlot].ownerClient == this &&
+                    gMali.slots[csgSlot].ownerGroupIdx == in->group_handle) {
+                    IOLog("Tb375fcMali: [v14-ws-recover] TERMINATING wedged WS CSG[%u] ep=0x%x flt=%u sync=%u\n",
+                          csgSlot, csgEpCur, anyFault ? 1u : 0u, allSyncWaitIdle ? 1u : 0u);
+                    evictHwSlotLocked(csgSlot, true);
+                }
+                IOLockUnlock(gMali.schedLock);
             }
         }
 
