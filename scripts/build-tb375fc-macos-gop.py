@@ -389,23 +389,14 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
 
     text = text.replace('mapDeviceMemoryWithIndex(0,kIOMapInhibitCache)', 'mapDeviceMemoryWithIndex(0,kIOMapWriteCombineCache)', 1)
 
-    # Enable live VSync from boot-arg "vsync=<Hz>" (fallback to upstream "sheng-vsync=<Hz>").
-    vsync_old = 'unsigned hz=0;PE_parse_boot_argn("sheng-vsync",&hz,sizeof(hz));return hz;'
-    if text.count(vsync_old) != 1:
-        raise SystemExit('NativeLegacyDisplay.cpp native_legacy_refresh_hz anchor changed')
-    text = text.replace(
-        vsync_old,
-        'unsigned hz=0;PE_parse_boot_argn("sheng-vsync",&hz,sizeof(hz));if(!hz)PE_parse_boot_argn("vsync",&hz,sizeof(hz));return hz;',
-        1,
-    )
-
-    # Include locks/thread headers for the 4-thread work-stealing dirty-hashed stripe blitter.
+    # Include IOLocks.h for the 4-thread work-stealing dirty-hashed stripe blitter
+    # (<kern/thread.h> is already included in CI's GopFramebuffer NativeLegacyDisplay.cpp).
     iolib_inc = '#include <IOKit/IOLib.h>'
     if text.count(iolib_inc) != 1:
         raise SystemExit('NativeLegacyDisplay.cpp IOLib.h include changed')
     text = text.replace(
         iolib_inc,
-        iolib_inc + '\n#include <IOKit/IOLocks.h>\n#include <kern/thread.h>',
+        iolib_inc + '\n#include <IOKit/IOLocks.h>',
         1,
     )
 
@@ -619,7 +610,7 @@ static bool tb375fc_parallel_bgra_blit(volatile void *dst, uint64_t dstLength, u
         '        {\n'
         '            static int s_par_off = -1;\n'
         '            if (s_par_off < 0) { unsigned pv = 1; PE_parse_boot_argn("tb-par-blit", &pv, sizeof(pv)); s_par_off = (pv == 0); }\n'
-        '            if (!half && !s_par_off) {\n'
+        '            if (nativeFull && !half && !s_par_off) {\n'
         '                if (!native_legacy_prepare_scanout()) { OSSafeReleaseNULL(source); native_legacy_transfer_observed(kIOReturnNotReady, request, 0); return; }\n'
         '                uint64_t copyStart; __asm__ volatile("isb\\n\\tmrs %0, cntpct_el0" : "=r"(copyStart));\n'
         '                uint32_t dirtyRows = 0;\n'
@@ -664,8 +655,9 @@ static bool tb375fc_parallel_bgra_blit(volatile void *dst, uint64_t dstLength, u
         '                    }\n'
         '                }\n'
         '                shadowValid=false; OSSafeReleaseNULL(source); transferred=true;\n'
+        '                countFormat(8); obsPath(4);\n'
         '                native_legacy_transfer_observed(kIOReturnSuccess, request, length);\n'
-        '                finishTransfer(request);\n'
+        '                finishTransfer(request, false, mach_absolute_time());\n'
         '                return;\n'
         '            }\n'
         '        }\n'
