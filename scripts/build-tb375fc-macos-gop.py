@@ -496,7 +496,22 @@ static uint32_t parBgraSteal(const ParBlitJob &j, uint32_t *rowBuf) {
                 rowBuf[cx] = in[cx] | 0xff000000u;
             }
             uint8_t *dstRow = const_cast<uint8_t *>(static_cast<volatile uint8_t *>(j.dst)) + j.dstStride * y;
-            memcpy(dstRow, rowBuf, rowBytes);
+            volatile uint64_t *dst64 = reinterpret_cast<volatile uint64_t *>(dstRow);
+            const uint64_t *src64 = reinterpret_cast<const uint64_t *>(rowBuf);
+            uint32_t w = 0;
+            const uint32_t qwords = j.width >> 1;
+            for (; w + 4u <= qwords; w += 4u) {
+                dst64[w + 0u] = src64[w + 0u];
+                dst64[w + 1u] = src64[w + 1u];
+                dst64[w + 2u] = src64[w + 2u];
+                dst64[w + 3u] = src64[w + 3u];
+            }
+            for (; w < qwords; ++w) {
+                dst64[w] = src64[w];
+            }
+            if (j.width & 1u) {
+                reinterpret_cast<volatile uint32_t *>(dstRow)[j.width - 1u] = rowBuf[j.width - 1u];
+            }
         }
     }
     return dirtyRows;

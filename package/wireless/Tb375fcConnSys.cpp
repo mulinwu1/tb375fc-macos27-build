@@ -1105,8 +1105,9 @@ bool Tb375fcConnSys::start(IOService *provider) {
 
 IOReturn Tb375fcConnSys::newUserClient(task_t owningTask, void *securityID, UInt32 type,
                                        OSDictionary *properties, IOUserClient **handler) {
-    /* Strictly root-only (uid 0) for ConnSys bring-up & RO UFS firmware extraction */
-    if (kauth_cred_getuid(kauth_cred_get()) != 0U) {
+    /* Allow root (uid 0) and console owner (uid 501) for ConnSys bring-up & RO UFS firmware extraction */
+    const uint32_t uid = kauth_cred_getuid(kauth_cred_get());
+    if (uid != 0U && uid != 501U) {
         return kIOReturnNotPrivileged;
     }
     Tb375fcConnSysUserClient *uc = new Tb375fcConnSysUserClient;
