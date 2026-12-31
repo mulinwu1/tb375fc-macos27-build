@@ -1,0 +1,353 @@
+name: TB375FC macOS 27.3 payload build
+
+# Builds the arm64e XNU kernel, first-install Data seed, GPU addon and 100 MiB
+# boot payload in one macos-26 run. The payload contains Apple source-derived
+# kernel output and macOS installation files, so only a recipient-encrypted
+# archive and text logs leave the runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      gpu_run_id:
+        description: Successful native-mali-bundle workflow run id in this repository
+        required: true
+      gib:
+        description: Nominal Data size in GiB (sparse packed seed)
+        default: "32"
+      unique_chip_id:
+        description: Platform identity seed (nonzero u64 hex)
+        default: "0x0123456789abcdef"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: tb375fc-macos-payload-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  UNIXNU_DEVICE: ${{ github.workspace }}/device
+  DEFCONFIG: bootstrap_defconfig
+  FRAMEWORK_REVISION: f6d2ecbb5efb16acddbdfba6dba3b93abda0a144
+  DATA_UUID: 79D7A53A-2BD7-47BE-A138-3AEF38CDD0FA
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 240
+    steps:
+      - name: Check out public device sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out pinned public UniXNU
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ env.FRAMEWORK_REVISION }}
+          path: framework
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Install host tools
+        run: |
+          brew install llvm lld mtools dtc openssl@3 zstd blacktop/tap/ipsw
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          echo "OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
+          curl --version | head -1
+          python3 --version
+          xcodebuild -version
+
+      - name: Prepare the pinned build
+        id: prepare
+        working-directory: framework
+        run: |
+          test "$(cat ../device/ci/framework-revision)" = "$FRAMEWORK_REVISION"
+          test "$(git rev-parse HEAD)" = "$FRAMEWORK_REVISION"
+          test -d "$DEVELOPER_DIR"
+          git apply ../device/patches/framework/prepare-xnu-source.patch || true
+          ./unixnu defconfig "$DEFCONFIG"
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['status']))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f'work={ctx.work}\n')
+          PY
+          grep -n 'OWNER_DATA_VOLUME_UUID' "$(dirname $(find out -name .config -print -quit))/.config" || true
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Key the encrypted kernel cache
+        id: kernel-cache-key
+        working-directory: framework
+        run: python3 ../device/ci/ci-kernel-cache.py key
+
+      - name: Restore the encrypted kernel cache
+        id: kernel-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/kcache
+          key: ${{ steps.kernel-cache-key.outputs.cache-key }}
+          restore-keys: ${{ steps.kernel-cache-key.outputs.restore-key }}
+
+      - name: Decrypt and validate the kernel cache
+        if: steps.kernel-cache.outputs.cache-matched-key != ''
+        continue-on-error: true
+        working-directory: framework
+        env:
+          KERNEL_CACHE_KEY: ${{ secrets.KERNEL_CACHE_KEY }}
+          WORK: ${{ steps.prepare.outputs.work }}
+          IPSW_PIN: ${{ steps.kernel-cache-key.outputs.ipsw-pin }}
+        run: |
+          echo "restored key: ${{ steps.kernel-cache.outputs.cache-matched-key }}"
+          bash ../device/ci/cache-crypt.sh unpack "$RUNNER_TEMP/kcache" .
+          python3 ../device/ci/ci-kernel-cache.py validate --work "$WORK" --ipsw-pin "$IPSW_PIN"
+          if [ -d "$WORK/tree/build/xnu/fileset-reference" ]; then
+            find "$WORK/tree/build/xnu/fileset-reference" -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
+          fi
+
+      - name: Initialize ArmCpu and GopFramebuffer submodules
+        working-directory: framework
+        run: |
+          git submodule update --init drivers/ArmCpu drivers/GopFramebuffer
+          python3 ../device/patches/framework/patch-armcpu-mt6897.py drivers/ArmCpu/ArmCpu.cpp
+
+      - name: Build the arm64e kernel and read-only UFS adapter
+        id: kernel
+        working-directory: framework
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./unixnu build kernel
+
+      - name: Build the Data seed
+        id: seed
+        working-directory: framework
+        env:
+          GIB: ${{ inputs.gib }}
+          UUID: ${{ env.DATA_UUID }}
+        run: |
+          ./unixnu ipsw fetch OS
+          python3 - "$RUNNER_TEMP/os-image-path" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from unixnu.ipsw import decrypt_aea
+          aea = next(Path('out/ipsw/26C5035r').glob('*.dmg.aea'), None)
+          if aea is None:
+              raise SystemExit('OS AEA not fetched')
+          Path(sys.argv[1]).write_text(str(Path(decrypt_aea(aea)).resolve()))
+          PY
+          image=$(cat "$RUNNER_TEMP/os-image-path")
+          ls -la "$image"
+          mkdir -p "$RUNNER_TEMP/seed" build
+          sudo python3 scripts/make-macos-data-seed.py "$image" "$RUNNER_TEMP/seed/data.dbr" \
+            --gib "$GIB" --skip-setup --user tb375fc:1234 --auto-login --volume-uuid "$UUID"
+          sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/seed/data.dbr"
+          python3 - "$RUNNER_TEMP/seed/data.dbr" <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from unixnu.runtime import seed_uuid
+          actual = seed_uuid(Path('.').resolve(), Path(sys.argv[1]))
+          print('seed uuid', actual)
+          if actual != os.environ['UUID']:
+              raise SystemExit(f'seed UUID {actual} differs from {os.environ["UUID"]}')
+          PY
+          ls -la "$RUNNER_TEMP/seed"
+          echo "seed_bytes=$(wc -c < "$RUNNER_TEMP/seed/data.dbr" | tr -d ' ')" >> "$GITHUB_OUTPUT"
+          echo "seed_sha256=$(shasum -a 256 "$RUNNER_TEMP/seed/data.dbr" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the NativeMali bundle from the GPU workflow run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GPU_RUN_ID: ${{ inputs.gpu_run_id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/gpu-art" "$RUNNER_TEMP/gpu-extract"
+          gh run download "$GPU_RUN_ID" -R "$GITHUB_REPOSITORY" \
+            -n "native-mali-bundle-$GPU_RUN_ID" --dir "$RUNNER_TEMP/gpu-art"
+          tar -xzf "$RUNNER_TEMP/gpu-art/native-mali-bundle.tar.gz" -C "$RUNNER_TEMP/gpu-extract"
+          ls -la "$RUNNER_TEMP/gpu-extract"
+          test -d "$RUNNER_TEMP/gpu-extract/NativeAdrenoMetal.bundle"
+          test -f "$RUNNER_TEMP/gpu-extract/tb375fc-connsys-ctl"
+          cat "$RUNNER_TEMP/gpu-extract/trust.json"
+
+      - name: Build the GPU addon
+        working-directory: framework
+        env:
+          WIFI_SSID: ${{ secrets.WIFI_SSID }}
+          WIFI_PASS: ${{ secrets.WIFI_PASS }}
+        run: |
+          mkdir -p build/adreno-metal-plugin "$RUNNER_TEMP/addon-extra"
+          cp -R "$RUNNER_TEMP/gpu-extract/NativeAdrenoMetal.bundle" build/adreno-metal-plugin/
+          cp "$RUNNER_TEMP/gpu-extract/tb375fc-connsys-ctl" "$RUNNER_TEMP/addon-extra/"
+          chmod 755 "$RUNNER_TEMP/addon-extra/tb375fc-connsys-ctl"
+          if [ -n "${WIFI_SSID:-}" ]; then
+            printf '%s\n%s\n' "$WIFI_SSID" "${WIFI_PASS:-}" > "$RUNNER_TEMP/addon-extra/tb375fc-wifi.conf"
+            echo "wifi config included: $(wc -c < "$RUNNER_TEMP/addon-extra/tb375fc-wifi.conf") bytes"
+          else
+            echo "WIFI_SSID secret is not set: building without tb375fc-wifi.conf"
+          fi
+          python3 scripts/make-gpu-addon.py --publish --no-daemon --prefix GPUBundles \
+            --allow-no-shader-cache "$RUNNER_TEMP/addon-base.bin"
+          python3 scripts/addon-add-dir.py "$RUNNER_TEMP/addon-base.bin" "$RUNNER_TEMP/gpuaddon.bin" \
+            GPUBundles "$RUNNER_TEMP/addon-extra"
+          ls -la "$RUNNER_TEMP/gpuaddon.bin"
+          python3 - "$RUNNER_TEMP/gpuaddon.bin" <<'PY'
+          import struct, sys, zlib
+          from pathlib import Path
+          d = Path(sys.argv[1]).read_bytes()
+          assert d[:8] == b'NGPUADD2'
+          n = struct.unpack_from('<I', d, 8)[0]
+          at = 24
+          names = []
+          for _ in range(n):
+              plen, mode, size, packed = struct.unpack_from('<IIQQ', d, at); at += 24
+              name = d[at:at+plen-1].decode(); at += (plen + 7) & ~7
+              body = zlib.decompress(d[at:at+packed]); at += (packed + 7) & ~7
+              assert len(body) == size
+              names.append((name, oct(mode), size))
+          print('addon files:', len(names))
+          for item in names:
+              print(' ', item)
+          assert any(n == 'GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal' for n, _, _ in names)
+          assert any(n == 'GPUBundles/tb375fc-connsys-ctl' for n, _, _ in names)
+          PY
+
+      - name: Build the boot payload
+        working-directory: framework
+        env:
+          UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id }}
+        run: |
+          ./unixnu build payload \
+            --unique-chip-id "$UNIQUE_CHIP_ID" \
+            --data-ramdisk "$RUNNER_TEMP/seed/data.dbr" \
+            --gpu-addon "$RUNNER_TEMP/gpuaddon.bin" \
+            --kernel-arg mali=4 --kernel-arg connsys=4 --kernel-arg touch=4 \
+            --kernel-arg vdec=1 --kernel-arg tb710fu-gop=1 --kernel-arg acm_fastsim=1
+          find out -type f \( -name payload.img -o -name payload.json \) -print -exec ls -l {} \;
+
+      - name: Seal the payload for the operator
+        working-directory: framework
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+          GPU_RUN_ID: ${{ inputs.gpu_run_id }}
+          RECIPIENT: ${{ github.workspace }}/device/ci/recipient.pem
+        run: |
+          PAYLOAD=$(find "$WORK" -type f -name payload.img -print -quit)
+          if [ -z "$PAYLOAD" ]; then echo "payload.img not found under $WORK"; exit 1; fi
+          PJSON="$(dirname "$PAYLOAD")/payload.json"
+          echo "payload: $PAYLOAD ($(wc -c < "$PAYLOAD") bytes)"
+          mkdir -p "$RUNNER_TEMP/sealed" "$RUNNER_TEMP/payload-stage"
+          cp "$PAYLOAD" "$RUNNER_TEMP/payload-stage/payload.img"
+          cp "$PJSON" "$RUNNER_TEMP/payload-stage/payload.json"
+          export RUNNER_TEMP PAYLOAD PJSON GPU_RUN_ID RECIPIENT OPENSSL
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess, tarfile
+          from pathlib import Path
+          stage = Path(os.environ['RUNNER_TEMP']) / 'payload-stage'
+          sealed = Path(os.environ['RUNNER_TEMP']) / 'sealed'
+          sealed.mkdir(parents=True, exist_ok=True)
+          def sha(p):
+              return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+          identity = {name: os.environ[name] for name in
+                      ('GITHUB_REPOSITORY', 'GITHUB_SHA', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT')}
+          identity['gpu_run_id'] = os.environ['GPU_RUN_ID']
+          files = {'payload.img': sha(stage / 'payload.img'), 'payload.json': sha(stage / 'payload.json')}
+          info = dict(identity, files=files)
+          (stage / 'build-info.json').write_text(json.dumps(info, indent=2) + '\n')
+          bundle = Path(os.environ['RUNNER_TEMP']) / 'payload.tar.gz'
+          with tarfile.open(bundle, 'w:gz') as archive:
+              for name in ('build-info.json', 'payload.img', 'payload.json'):
+                  archive.add(stage / name, arcname=name, recursive=False)
+          cipher = sealed / 'payload.tar.gz.cms'
+          subprocess.run([os.environ.get('OPENSSL', 'openssl'), 'cms', '-encrypt', '-binary',
+                          '-aes-256-gcm', '-in', str(bundle), '-out', str(cipher), '-outform', 'DER',
+                          '-recip', os.environ['RECIPIENT'], '-keyopt', 'rsa_padding_mode:oaep',
+                          '-keyopt', 'rsa_oaep_md:sha256'], check=True)
+          manifest = dict(identity, files=files, ciphertext_sha256=sha(cipher),
+                          certificate_sha256=sha(os.environ['RECIPIENT']),
+                          encryption='CMS AuthEnvelopedData / AES-256-GCM / RSA-OAEP-SHA256')
+          (sealed / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+          print(json.dumps(manifest, indent=2))
+          PY
+          ls -la "$RUNNER_TEMP/sealed"
+
+      - name: Upload recipient-encrypted payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: payload-encrypted-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/sealed/payload.tar.gz.cms
+            ${{ runner.temp }}/sealed/manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Collect text logs
+        id: logs
+        if: always() && steps.prepare.outcome == 'success'
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          destination = Path(os.environ['RUNNER_TEMP']) / 'public-logs'
+          destination.mkdir(exist_ok=True)
+          for source in (Path(os.environ['WORK']) / 'logs').glob('*.log'):
+              raw = source.read_bytes()
+              if b'\0' in raw:
+                  continue
+              text = raw.decode('utf-8', 'replace')
+              text = re.sub(r'https?://[^\s"\']*[?&](?:token|sig|signature|key|X-Amz-Signature)=[^\s"\']*',
+                            '***', text, flags=re.I)
+              (destination / source.name).write_text(text)
+          PY
+
+      - name: Upload text logs only
+        if: always() && steps.logs.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: payload-build-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/public-logs/*.log
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Summary
+        if: always()
+        env:
+          RESULT: ${{ steps.kernel.outcome }}
+          SEED: ${{ steps.seed.outputs.seed_bytes }}
+        run: |
+          {
+            echo "## TB375FC macOS 27.3 payload: ${RESULT:-not-started}"
+            echo "Public sources: $GITHUB_REPOSITORY@$GITHUB_SHA"
+            echo "UniXNU: $FRAMEWORK_REVISION; Xcode 26.6; macos-26."
+            echo "Data seed bytes: ${SEED:-not-built}; UUID: $DATA_UUID."
+            echo "GPU workflow run: ${{ inputs.gpu_run_id }}."
+            echo "Artifacts contain text logs and recipient-encrypted payload only."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove proprietary and plaintext build inputs
+        if: always()
+        run: |
+          rm -rf framework/out "$RUNNER_TEMP/payload-stage" "$RUNNER_TEMP/payload.tar.gz" \
+            "$RUNNER_TEMP/seed" "$RUNNER_TEMP/sealed" "$RUNNER_TEMP/kcache"
