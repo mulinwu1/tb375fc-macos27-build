@@ -201,10 +201,12 @@ bool Tb375fcUfs::start(IOService *provider)
 {
     if (!IOBlockStorageDevice::start(provider) || !blocks) return false;
     uint64_t end = (uint64_t)first + blocks;
-    // super unallocated tail, mrdump, tb_ipados (sdc83, split from userdata 2026-11-09)
+    // super unallocated tail, mrdump, tb_ipados (sdc83): 64 GiB partition on this
+    // 256 GB tablet [45633528 .. 62410744); keep the 128 GB layout ranges too.
     if (!((first >= 1492992u && end <= 2803712u) ||
           (first >= 31170552u && end <= 31236088u) ||
-          (first >= 14393088u && end <= 31170552u))) {
+          (first >= 14393088u && end <= 31170552u) ||
+          (first >= 45633528u && end <= 62410744u))) {
         IOLog("Tb375fcUfs: window refused lba=%u blocks=%u\n", first, blocks);
         return false;
     }

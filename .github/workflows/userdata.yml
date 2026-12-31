@@ -1,0 +1,263 @@
+name: TB375FC macOS 27.3 userdata root image
+
+# Builds the SHNGROOT userdata image from the macOS 27.3 IPSW (OS, SystemOS, App
+# windows) for this tablet's 64 GiB tb_ipados partition [45633528..62410743].
+# The raw image contains Apple files; only recipient-encrypted split chunks and
+# plaintext layout/hash metadata leave the runner.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tb375fc-userdata-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  UNIXNU_DEVICE: ${{ github.workspace }}/device
+  DEFCONFIG: bootstrap_defconfig
+  FRAMEWORK_REVISION: f6d2ecbb5efb16acddbdfba6dba3b93abda0a144
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  userdata:
+    runs-on: macos-26
+    timeout-minutes: 240
+    steps:
+      - name: Check out public device sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out pinned public UniXNU
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ env.FRAMEWORK_REVISION }}
+          path: framework
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Install host tools
+        run: |
+          brew install openssl@3 blacktop/tap/ipsw pigz
+          echo "OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Prepare the pinned build
+        id: prepare
+        working-directory: framework
+        run: |
+          test "$(cat ../device/ci/framework-revision)" = "$FRAMEWORK_REVISION"
+          test "$(git rev-parse HEAD)" = "$FRAMEWORK_REVISION"
+          test -d "$DEVELOPER_DIR"
+          ./unixnu defconfig "$DEFCONFIG"
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['status']))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f'work={ctx.work}\n')
+          PY
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Build the userdata image
+        working-directory: framework
+        run: |
+          ./unixnu build userdata
+          find out -type f \( -name 'userdata-root.img' -o -name 'userdata-root.json' \) -print -exec ls -l {} \;
+
+      - name: Extract layout and compute kernel boot arguments
+        working-directory: framework
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+        run: |
+          IMG=$(find "$WORK" -type f -name 'userdata-root.img' -print -quit)
+          REPORT=$(find "$WORK" -type f -name 'userdata-root.json' -print -quit)
+          test -n "$IMG"
+          test -n "$REPORT"
+          mkdir -p "$RUNNER_TEMP/stage" "$RUNNER_TEMP/sealed"
+          cp "$IMG" "$RUNNER_TEMP/stage/userdata-root.img"
+          cp "$REPORT" "$RUNNER_TEMP/stage/userdata-root.json"
+          python3 - "$REPORT" "$RUNNER_TEMP/stage" <<'PY'
+          import json, sys, tomllib
+          from pathlib import Path
+          report = json.loads(Path(sys.argv[1]).read_text())
+          out = Path(sys.argv[2])
+          board = tomllib.loads(Path('device/board.toml').read_text()) if Path('device/board.toml').is_file() else tomllib.loads(Path('../device/board.toml').read_text())
+          first = int(board['userdata']['first_lba'])
+          uuid = {
+              'OS': '84581E99-85BE-4957-AC53-2947E887B3E4',
+              'SystemOS': '6678E466-2F88-4C56-9408-DC7361BAA0BA',
+              'App': 'F2AEA010-C8EB-4AF8-92A9-4B90781CD668',
+          }
+          prefix = {'OS': 'root', 'SystemOS': 'sys', 'App': 'app'}
+          args = ['tbroot=1', 'tb_unverified=1', 'tb_skip_ignition=1']
+          layout = {'first_lba': first, 'windows': []}
+          for w in report['windows']:
+              name = w['name']
+              if name not in uuid:
+                  continue
+              offset, size = int(w['offset']), int(w['size'])
+              if offset % 4096:
+                  raise SystemExit(f'{name}: offset {offset} is not 4 KiB aligned')
+              lba = first + offset // 4096
+              blocks = (size + 4095) // 4096
+              key = prefix[name]
+              args += [f'tb{key}_lba={lba}', f'tb{key}_blocks={blocks}', f'tb{key}_uuid={uuid[name]}']
+              layout['windows'].append({'name': name, 'offset': offset, 'size': size, 'lba': lba, 'blocks': blocks, 'uuid': uuid[name]})
+          layout['kernel_args'] = args
+          (out / 'layout.json').write_text(json.dumps(layout, indent=2) + '\n')
+          (out / 'bootargs.json').write_text(json.dumps(args, indent=2) + '\n')
+          print('BOOTARGS:', ' '.join(args))
+          print('LAYOUT:', json.dumps(layout, indent=2))
+          PY
+
+      - name: Compress and encrypt the image
+        env:
+          OPENSSL: ${{ env.OPENSSL }}
+          RECIPIENT: ${{ github.workspace }}/device/ci/recipient.pem
+        run: |
+          rm -rf framework/out
+          IMAGE="$RUNNER_TEMP/stage/userdata-root.img"
+          GZ="$RUNNER_TEMP/userdata-root.img.gz"
+          CMS="$RUNNER_TEMP/sealed/userdata-root.img.gz.cms"
+          pigz -6 -c "$IMAGE" > "$GZ"
+          rm -f "$IMAGE"
+          "$OPENSSL" cms -encrypt -binary -aes-256-gcm -stream -in "$GZ" \
+            -out "$CMS" -outform DER -recip "$RECIPIENT" \
+            -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          rm -f "$GZ"
+          mkdir -p "$RUNNER_TEMP/parts"
+          split -b 1800M -d -a 2 "$CMS" "$RUNNER_TEMP/parts/userdata-part-"
+          rm -f "$CMS"
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          parts = sorted(Path(os.environ['RUNNER_TEMP'], 'parts').glob('userdata-part-*'))
+          if not parts:
+              raise SystemExit('no ciphertext parts produced')
+          if len(parts) > 8:
+              raise SystemExit(f'{len(parts)} parts exceed the 8 upload steps')
+          entries = []
+          for p in parts:
+              h = hashlib.sha256()
+              with p.open('rb') as f:
+                  while chunk := f.read(8 << 20):
+                      h.update(chunk)
+              entries.append({'name': p.name, 'size': p.stat().st_size, 'sha256': h.hexdigest()})
+          manifest = {
+              'GITHUB_REPOSITORY': os.environ['GITHUB_REPOSITORY'],
+              'GITHUB_SHA': os.environ['GITHUB_SHA'],
+              'GITHUB_RUN_ID': os.environ['GITHUB_RUN_ID'],
+              'GITHUB_RUN_ATTEMPT': os.environ['GITHUB_RUN_ATTEMPT'],
+              'encryption': 'CMS AuthEnvelopedData / AES-256-GCM / RSA-OAEP-SHA256 / stream',
+              'plaintext_name': 'userdata-root.img.gz',
+              'parts': entries,
+          }
+          Path(os.environ['RUNNER_TEMP'], 'sealed', 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+          print(json.dumps(manifest, indent=2))
+          PY
+          ls -la "$RUNNER_TEMP/parts" "$RUNNER_TEMP/stage"
+
+      - name: Upload metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: userdata-meta-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/sealed/manifest.json
+            ${{ runner.temp }}/stage/userdata-root.json
+            ${{ runner.temp }}/stage/layout.json
+            ${{ runner.temp }}/stage/bootargs.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload part 00
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: userdata-part-00-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/parts/userdata-part-00
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload part 01
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: userdata-part-01-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/parts/userdata-part-01
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload part 02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: userdata-part-02-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/parts/userdata-part-02
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload part 03
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: userdata-part-03-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/parts/userdata-part-03
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload part 04
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: userdata-part-04-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/parts/userdata-part-04
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload part 05
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: userdata-part-05-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/parts/userdata-part-05
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload part 06
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: userdata-part-06-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/parts/userdata-part-06
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload part 07
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: userdata-part-07-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/parts/userdata-part-07
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "## TB375FC userdata: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Layout and encrypted image parts are artifacts; no plaintext Apple image is uploaded." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove plaintext inputs
+        if: always()
+        run: |
+          rm -rf framework/out "$RUNNER_TEMP/stage" "$RUNNER_TEMP/parts" "$RUNNER_TEMP/sealed" "$RUNNER_TEMP/userdata-root.img.gz"

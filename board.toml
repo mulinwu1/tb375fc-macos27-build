@@ -63,6 +63,13 @@ title = "UniXNU"
 # machine_lockdown hits the arm_vm_init.c:1107 hint assertion on this board (devloop 20261108T163208Z).
 kernel_args = ["-v", "serial=3", "debug=0x14e", "-enable_kprintf_spam", "use_contiguous_hint=0"]
 
+[userdata]
+# This tablet's GPT: tb_ipados (sdc83) split from userdata, 64 GiB at 4 KiB LBAs.
+# The OS profile supplies [userdata] windows (OS, SystemOS, App).
+first_lba = 45633528
+last_lba = 62410743
+lba_bytes = 4096
+
 [payload.adt]
 # A software identity seed for this board, not an Apple chip ID.
 chip_id = "0x375FC"

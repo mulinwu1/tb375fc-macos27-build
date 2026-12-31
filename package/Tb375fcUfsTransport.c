@@ -44,13 +44,12 @@ static uint32_t bounce_xfer_bytes = BLOCK;
 static uint32_t io_lock, enabled, error_code = TB375FC_UFS_NOT_READY;
 static uint32_t write_win_locked = 0, write_win_first = 0, write_win_blocks = 0;
 static uint8_t  write_win_lun = 0xffu;
-/* SINGLE hard-bounded safe write zone for iPadOS 27 ONLY inside 128 GB LUN2 sdc83 [16,987,136..31,170,551]:
- *   - Android userdata (sdc80) [2,803,712 .. 16,987,135]: PHYSICALLY UNWRITABLE
- *   - iPadOS 27 RO roots       [16,990,208 .. 20,836,351]: PHYSICALLY UNWRITABLE (read-only in kernel)
- *   - 64 MiB guard band        [20,836,352 .. 20,852,735]: PHYSICALLY UNWRITABLE
- *   - iPadOS 27 32 GiB Data    [20,852,736 .. 29,250,000): ONLY WRITABLE ZONE (8,397,264 blocks = 32.033 GiB) */
-#define TB375FC_IPADOS_DATA_FLOOR_LBA      21260288u
-#define TB375FC_IPADOS_DATA_CEIL_EXCL_LBA  29660000u
+/* The only writable LUN2 zone on this 256 GB tablet is inside tb_ipados (sdc83)
+ * [45633528 .. 62410744). Android userdata [2803712 .. 45633528) stays unwritable.
+ * PersistStore (data-persist) still uses the 128 GB layout and is not enabled for
+ * this device; any such request is rejected by the safe-zone check below. */
+#define TB375FC_IPADOS_DATA_FLOOR_LBA      45633528u
+#define TB375FC_IPADOS_DATA_CEIL_EXCL_LBA  62410744u
 
 static int range_in_safe_zone(uint32_t first, uint32_t count)
 {
@@ -364,7 +363,8 @@ static int dme(unsigned op, unsigned attr, uint32_t value, uint32_t *out)
 
 static int is_mrdump_log_range(uint8_t lun, uint32_t lba, uint32_t count)
 {
-    return lun == LUN && count == 1u && lba >= (31170552u + 63492u) && lba < (31170552u + 64512u);
+    (void)lun; (void)lba; (void)count;
+    return 0;
 }
 
 static int submit_utrd(uint32_t dd, uint32_t prdt_entries, uint64_t timeout_ticks)
@@ -975,56 +975,8 @@ int tb375fc_ufs_write_blocks(uint32_t lba, uint32_t count, const void *in, int f
  * [31,170,552 + 63,492 .. 31,170,552 + 64,512). Never touches userdata or sdc83. */
 int tb375fc_ufs_write_mrdump_block(uint32_t lba, const void *in)
 {
-    if (!in || lba < (31170552u + 63492u) || lba >= (31170552u + 64512u)) return -(int)TB375FC_UFS_POLICY;
-    if (!__atomic_load_n(&enabled, __ATOMIC_ACQUIRE)) return -(int)error_code;
-    {
-        uint64_t wait_limit = ticks() + (frequency ? (frequency / 1000u) : 24000u);
-        while (!try_lock(&io_lock)) {
-            if (ticks() >= wait_limit) return -(int)TB375FC_UFS_BUSY;
-            __asm__ volatile("yield" ::: "memory");
-        }
-    }
-    const uint8_t *p = (const uint8_t *)in;
-    for (uint32_t i = 0; i < BLOCK; i++) bounce[i] = p[i];
-    bounce_xfer_bytes = BLOCK;
-    uint64_t deadline = ticks() + frequency;
-    int result = -(int)TB375FC_UFS_RESPONSE;
-    for (unsigned attempt = 0; attempt < 2u; attempt++) {
-        if (ticks() >= deadline) { result = -(int)TB375FC_UFS_TIMEOUT; break; }
-        zero(list, sizeof(list));
-        zero(command, sizeof(command));
-        command[0] = 0x01u;
-        command[1] = 0x20u;
-        command[2] = LUN;
-        command[3] = 0x07u;
-        put32(command + 12, BLOCK);
-        command[16] = 0x2Au;
-        command[17] = 0x08u; /* FUA */
-        put32(command + 18, lba);
-        command[23] = 0u;
-        command[24] = 1u;
-        uint32_t *prdt = (uint32_t *)(command + PRDT);
-        prdt[0] = (uint32_t)bounce_pa;
-        prdt[1] = (uint32_t)(bounce_pa >> 32);
-        prdt[3] = BLOCK - 1u;
-        uint64_t now = ticks();
-        uint64_t rem = (deadline > now) ? (deadline - now) : 1ULL;
-        int rc = submit_utrd(1u, 1u, rem);
-        if (rc < 0) { result = -(int)TB375FC_UFS_STATE; break; }
-        const uint8_t *q = command + RESP;
-        if (rc == 0 && (q[0] & 0x3fu) == 0x21u && q[2] == LUN && q[3] == 0x07u &&
-            q[6] == 0u && q[7] == 0u && (q[1] & 0x60u) == 0u && get32(q + 12) == 0u) {
-            result = 0;
-            break;
-        }
-        if (rc == 0 && (q[7] == 0x02u || q[7] == 0x08u)) {
-            delay_us(2000u);
-            continue;
-        }
-        break;
-    }
-    unlock(&io_lock);
-    return result;
+    (void)lba; (void)in;
+    return -(int)TB375FC_UFS_POLICY; /* old 128 GB mrdump slot lies inside this tablet's Android userdata */
 }
 
 int tb375fc_ufs_sync_cache(void)
