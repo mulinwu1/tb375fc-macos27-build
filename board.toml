@@ -54,7 +54,9 @@ DEVICE_MODEL = "TB375FC"
 
 [payload]
 volume = "TB375FC"
-size_mib = 100
+# 192 MiB matches the mtkloader UEPL window at 0xC0000000 (chainboot.py UEPL_MAX); the macOS
+# payload files (kernel.macho + Data seed + GPU addon) are ~159 MiB.
+size_mib = 192
 loader = "firmware"
 title = "UniXNU"
 # use_contiguous_hint=0 (as UniXNU-sheng/uke/j716f): with the hint, arm_vm_prot_finalize in
