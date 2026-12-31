@@ -71,6 +71,58 @@ jobs:
           cs = cs.replace('UEPL_MAX = 0x4000000', 'UEPL_MAX = 0xC000000', 1)
           cs = cs.replace('UEPL_DEST = 0x66f00000', 'UEPL_DEST = 0xc0000000', 1)
           open(cp, 'w').write(cs)
+
+          # 3. Mirror loader output into the pmsg DBGC ring (pmsg-ramoops-0) so a silent
+          #    failure/reset on the tablet can be read back in TWRP/Android.
+          h = 'loader/mtkdbg.h'
+          hs = open(h).read()
+          anchor = '/* ---- framebuffer text ---- */'
+          add = '''/* ---- pmsg log: loader output mirrored into the pmsg zone (pmsg-ramoops-0) ---- */
+
+static inline void pmlog_reset(void)
+{
+	PMSG_HDR->sig = RAMOOPS_SIG;
+	PMSG_HDR->start = 0;
+	PMSG_HDR->size = 0;
+}
+
+static inline void pmlog_putc(char c)
+{
+	uint32_t at = PMSG_HDR->start, size = PMSG_HDR->size;
+
+	if (PMSG_HDR->sig != RAMOOPS_SIG || at >= PMSG_CAP || size > PMSG_CAP) {
+		pmlog_reset();
+		at = size = 0;
+	}
+	PMSG_DATA[at] = c;
+	if (++at == PMSG_CAP) {
+		at = 0;
+	}
+	if (size < PMSG_CAP) {
+		size++;
+	}
+	PMSG_HDR->start = at;
+	PMSG_HDR->size = size;
+}
+
+'''
+          assert anchor in hs, 'framebuffer anchor not found in mtkdbg.h'
+          macros = '''#define PMSG_HDR  ((volatile struct ramoops_hdr *)RAMOOPS_PMSG)
+#define PMSG_DATA ((volatile char *)(RAMOOPS_PMSG + sizeof(struct ramoops_hdr)))
+#define PMSG_CAP  (RAMOOPS_PMSG_SIZE - sizeof(struct ramoops_hdr))
+
+'''
+          hs = hs.replace(anchor, macros + add + anchor, 1)
+          open(h, 'w').write(hs)
+
+          old_out = '\tdbg_putc(c);\n}\n\nstatic void out(const char *s)'
+          new_out = '\tdbg_putc(c);\n\tpmlog_putc(c);\n}\n\nstatic void out(const char *s)'
+          assert old_out in s, 'out_putc body not found in mtkloader.c'
+          s = s.replace(old_out, new_out, 1)
+          old_reset = '\tplog_reset();\n'
+          assert old_reset in s, 'plog_reset call not found in mtkloader.c'
+          s = s.replace(old_reset, '\tplog_reset();\n\tpmlog_reset();\n', 1)
+          open(p, 'w').write(s)
           print('Patched mtkloader.c and chainboot.py for 192MiB UEPL @ 0xC0000000 successfully')
           PY
 
