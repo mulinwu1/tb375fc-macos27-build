@@ -29,7 +29,7 @@ jobs:
       - name: Prepare patched xnu-kernel-mtk-helio base
         run: |
           set -e
-          git clone --depth 1 https://github.com/oosexgang/xnu-kernel-mtk-helio.git base
+          git clone --depth 1 https://github.com/Halk56855/xnu-kernel-mtk-helio.git base
           cd base
           git fetch --depth 1 origin fa0e15fe6a991a0ec28157a934103c65b8f86038 || true
           git checkout fa0e15fe6a991a0ec28157a934103c65b8f86038
