@@ -2862,9 +2862,17 @@ IOReturn Tb375fcMaliUserClient::clientMemoryForType(UInt32 type, IOOptionBits *o
     return kIOReturnSuccess;
 }
 
+/* v21 diag: WindowServer GPU submission counters, printed in the periodic mali-hw line. */
+static uint32_t gWsSubmitCalls;
+static uint32_t gWsFenceWaits;
+
 IOReturn Tb375fcMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                                                IOExternalMethodDispatch *, OSObject *, void *) {
     if (!gMali.ready || !args) return kIOReturnNotReady;
+    if (fIsWindowServer) {
+        if (selector == MALI_SEL_GROUP_SUBMIT) __atomic_fetch_add(&gWsSubmitCalls, 1u, __ATOMIC_RELAXED);
+        else if (selector == MALI_SEL_FENCE_WAIT) __atomic_fetch_add(&gWsFenceWaits, 1u, __ATOMIC_RELAXED);
+    }
 
     if (!fIsBgDaemon && (selector == MALI_SEL_GROUP_SUBMIT || selector == MALI_SEL_FENCE_WAIT ||
                          selector == MALI_SEL_BO_IMPORT_HOST || selector == MALI_SEL_BO_CREATE ||
@@ -4584,13 +4592,15 @@ static void maliDriverWorker(void *, wait_result_t) {
                 uint32_t tl0 = gMali.csramMap.va ? rd32(gMali.csramMap.va, 0xc00u + 0x1208u) : 0u;
                 uint32_t tl1 = gMali.csramMap.va ? rd32(gMali.csramMap.va, 0xc00u + 0x120cu) : 0u;
                 uint32_t tl2 = gMali.csramMap.va ? rd32(gMali.csramMap.va, 0xc00u + 0x1210u) : 0u;
-                IOLog("Tb375fcMali: [mali-hw #%u %s] gf=%u sf=%u gv=%u avgMHz=%u sh=0x%x | dram=%u cpu=%u/%u/%u/%u req=%u/%u/%u tlim=%u/%u/%u tc=%u dvfs=%u/%u\n",
+                IOLog("Tb375fcMali: [mali-hw #%u %s] gf=%u sf=%u gv=%u avgMHz=%u sh=0x%x | dram=%u cpu=%u/%u/%u/%u req=%u/%u/%u tlim=%u/%u/%u tc=%u dvfs=%u/%u wssub=%u wsfw=%u\n",
                       logSeq, tstr, gf, sf, gv, avgMhz,
                       (!gSlp && gMali.maliReg.va) ? rd32(gMali.maliReg.va, 0x0140u) : 0u,
                       dramMbps, cmhz[0], cmhz[1], cmhz[2], cmhz[3],
                       creq[0]/1000u, creq[1]/1000u, creq[2]/1000u,
                       tl0, tl1, tl2, __atomic_load_n(&gMali.cpuThermalCool, __ATOMIC_RELAXED),
-                      gMali.dvfsUpCnt, gMali.dvfsDnCnt);
+                      gMali.dvfsUpCnt, gMali.dvfsDnCnt,
+                      __atomic_load_n(&gWsSubmitCalls, __ATOMIC_RELAXED),
+                      __atomic_load_n(&gWsFenceWaits, __ATOMIC_RELAXED));
             }
         }
     }

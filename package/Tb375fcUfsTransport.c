@@ -361,10 +361,15 @@ static int dme(unsigned op, unsigned attr, uint32_t value, uint32_t *out)
     return result;
 }
 
+/* TB375FC TBKL flight-recorder slots: 2 x 9 blocks at the free tail of the tb_ipados
+ * window (Tb375fcDiag.c TB375FC_LOG_LBA). One 4 KiB block per request. */
+#define TB375FC_LOG_FIRST_LBA 62400000u
+#define TB375FC_LOG_BLOCKS    18u
+
 static int is_mrdump_log_range(uint8_t lun, uint32_t lba, uint32_t count)
 {
-    (void)lun; (void)lba; (void)count;
-    return 0;
+    return lun == LUN && count == 1u && lba >= TB375FC_LOG_FIRST_LBA &&
+           (uint64_t)lba + count <= (uint64_t)TB375FC_LOG_FIRST_LBA + TB375FC_LOG_BLOCKS;
 }
 
 static int submit_utrd(uint32_t dd, uint32_t prdt_entries, uint64_t timeout_ticks)
@@ -885,7 +890,7 @@ int tb375fc_ufs_set_write_window(uint8_t lun, uint32_t first_lba, uint32_t block
 
 static int transfer_write_blocks(uint8_t lun, uint32_t lba, uint32_t count, int fua, uint64_t deadline)
 {
-    if (!write_range_allowed(lun, lba, count)) return fail(TB375FC_UFS_POLICY);
+    if (!write_range_allowed(lun, lba, count) && !is_mrdump_log_range(lun, lba, count)) return fail(TB375FC_UFS_POLICY);
     uint32_t nbytes = count * BLOCK;
     bounce_xfer_bytes = nbytes;
     for (unsigned attempt = 0; attempt < 3u; attempt++) {
@@ -975,8 +980,14 @@ int tb375fc_ufs_write_blocks(uint32_t lba, uint32_t count, const void *in, int f
  * [31,170,552 + 63,492 .. 31,170,552 + 64,512). Never touches userdata or sdc83. */
 int tb375fc_ufs_write_mrdump_block(uint32_t lba, const void *in)
 {
-    (void)lba; (void)in;
-    return -(int)TB375FC_UFS_POLICY; /* old 128 GB mrdump slot lies inside this tablet's Android userdata */
+    if (!in || !is_mrdump_log_range(LUN, lba, 1u)) return -(int)TB375FC_UFS_POLICY;
+    if (!__atomic_load_n(&enabled, __ATOMIC_ACQUIRE)) return -(int)error_code;
+    if (!try_lock(&io_lock)) return -(int)TB375FC_UFS_BUSY;
+    const uint8_t *p = (const uint8_t *)in;
+    for (uint32_t i = 0; i < BLOCK; i++) bounce[i] = p[i];
+    int result = transfer_write_blocks(LUN, lba, 1, 1, ticks() + frequency * 2ULL);
+    unlock(&io_lock);
+    return result;
 }
 
 int tb375fc_ufs_sync_cache(void)

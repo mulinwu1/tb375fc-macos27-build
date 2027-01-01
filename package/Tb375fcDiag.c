@@ -24,8 +24,13 @@ extern int tb375fc_ufs_write_mrdump_block(uint32_t lba, const void *in);
 void tb375fc_diag_fb_yield(void);
 
 #define UFS_PA      0x112b0000u
-#define MRD_LBA     31170552u
-#define MRD_BLOCKS  65536u
+/* TB375FC: the legacy 128 GB mrdump slot (31170552+64000) lies inside this tablet's
+ * Android userdata, so tb375fc_ufs_write_mrdump_block() refuses it. The two TBKL log
+ * slots live in the free tail of the tb_ipados window instead: above the Data seed
+ * (ends 58,286,584) and below the window end 62,410,744. The transport accepts only
+ * these 18 blocks (62400000..62400017). */
+#define TB375FC_LOG_LBA  62400000u
+#define TB375FC_LOG_END  62400018u
 #define BLOCK       TB375FC_DIAG_BLOCK
 #define LOG_BYTES   TB375FC_DIAG_LOG_BYTES
 #define LOG_BLOCK   TB375FC_DIAG_SLOT_BLOCK
@@ -53,6 +58,7 @@ void tb375fc_diag_fb_yield(void);
 _Static_assert(LOG_BLOCK >= 12u * 5291u, "overlaps screenshot slots");
 _Static_assert(LOG_BLOCK + 2u * SLOT_BLOCKS <= 64512u, "overlaps UEFI log");
 _Static_assert(LOG_BYTES == (SLOT_BLOCKS - 1u) * BLOCK, "log slot size");
+_Static_assert(TB375FC_LOG_END <= 62410744u, "log slots outside tb_ipados window");
 
 static uint32_t list[256] ALIGN_DMA;
 static uint8_t command[2048] ALIGN_DMA;
@@ -294,9 +300,9 @@ static void absorb_uic_error(void)
  */
 static int __attribute__((unused)) write_permitted(uint32_t lba, uint32_t blocks)
 {
-    return blocks == 1 && lba >= MRD_LBA + LOG_BLOCK &&
-        (uint64_t)lba + blocks <= (uint64_t)MRD_LBA + LOG_BLOCK + 2u * SLOT_BLOCKS &&
-        (uint64_t)lba + blocks <= (uint64_t)MRD_LBA + MRD_BLOCKS;
+    return blocks == 1 && lba >= TB375FC_LOG_LBA &&
+        (uint64_t)lba + blocks <= (uint64_t)TB375FC_LOG_LBA + 2u * SLOT_BLOCKS &&
+        (uint64_t)lba + blocks <= (uint64_t)TB375FC_LOG_END;
 }
 
 static int dma_extent(void *p, size_t n, uint64_t *pa)
@@ -634,7 +640,7 @@ static int diag_flush_internal(int allow_sleep)
     unlock(&ring_lock); irq_restore(irq);
 
     uint64_t now = ticks();
-    uint32_t next = seq + 1u, base = MRD_LBA + LOG_BLOCK + (next & 1u) * SLOT_BLOCKS;
+    uint32_t next = seq + 1u, base = TB375FC_LOG_LBA + (next & 1u) * SLOT_BLOCKS;
     uint32_t previous_error = __atomic_load_n(&error_code, __ATOMIC_RELAXED);
     zero(bounce, BLOCK);
     int result = write_mrdump_block_retry(base, bounce, allow_sleep); /* invalidate target, keep other slot intact */
