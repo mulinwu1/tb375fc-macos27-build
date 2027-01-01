@@ -232,13 +232,38 @@ jobs:
           assert any(n == 'GPUBundles/tb375fc-connsys-ctl' for n, _, _ in names)
           PY
 
+      - name: Fetch and bundle the original IPSW trust caches
+        working-directory: framework
+        run: |
+          ./unixnu ipsw fetch StaticTrustCache 'Cryptex1,SystemTrustCache' 'Cryptex1,AppTrustCache'
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          ctx = Context(parser().parse_args(['status']))
+          source = Ipsw(ctx)
+          comps = ['StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache']
+          with open(os.environ['RUNNER_TEMP'] + '/trustpaths', 'w') as f:
+              for comp in comps:
+                  f.write(str(source.extract(comp)) + '\n')
+          PY
+          STATIC=$(sed -n '1p' "$RUNNER_TEMP/trustpaths")
+          SYS=$(sed -n '2p' "$RUNNER_TEMP/trustpaths")
+          APP=$(sed -n '3p' "$RUNNER_TEMP/trustpaths")
+          test -f "$STATIC"; test -f "$SYS"; test -f "$APP"
+          python3 scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/original-trust.bundle" "$STATIC" "$SYS" "$APP"
+          ls -l "$RUNNER_TEMP/original-trust.bundle"
+          shasum -a 256 "$RUNNER_TEMP/original-trust.bundle"
+
       - name: Build the boot payload
         working-directory: framework
         env:
           UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id }}
         run: |
           ./unixnu build payload \
-            --unique-chip-id "$UNIQUE_CHIP_ID" \
+            --unique-chip-id "$UNIQUE_CHIP_ID"             --trust-cache "$RUNNER_TEMP/original-trust.bundle" \
             --data-ramdisk "$RUNNER_TEMP/seed/data.dbr" \
             --gpu-addon "$RUNNER_TEMP/gpuaddon.bin" \
             --kernel-arg mali=4 --kernel-arg connsys=4 --kernel-arg touch=4 \
@@ -350,4 +375,4 @@ jobs:
         if: always()
         run: |
           rm -rf framework/out "$RUNNER_TEMP/payload-stage" "$RUNNER_TEMP/payload.tar.gz" \
-            "$RUNNER_TEMP/seed" "$RUNNER_TEMP/sealed" "$RUNNER_TEMP/kcache"
+            "$RUNNER_TEMP/seed" "$RUNNER_TEMP/sealed" "$RUNNER_TEMP/kcache" \n            "$RUNNER_TEMP/original-trust.bundle" "$RUNNER_TEMP/trustpaths"
