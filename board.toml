@@ -83,7 +83,7 @@ lba_bytes = 4096
 # A software identity seed for this board, not an Apple chip ID.
 chip_id = "0x375FC"
 unique_chip_id = "required"
-owned_memory_size = "0x40000000"
+owned_memory_size = "0x100000000"
 psci_method = "smc"
 # Data seed RAM disk (ci data-seed workflow, framework make-data-seed.py), mounted on /private/var by
 # offline-owner-systemos-mount before launchd (as UniXNU-sheng). persistent_data keeps the ADT free of
