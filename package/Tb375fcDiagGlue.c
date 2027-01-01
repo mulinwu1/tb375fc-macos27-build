@@ -660,6 +660,17 @@ poll_thread(__unused void *param, __unused wait_result_t wr)
 		if (seconds >= 60u && (seconds % 60u) == 0u) {
 			if (tb710fu_gop_display_report) tb710fu_gop_display_report();
 		}
+		/* Fixed early-boot snapshots: keep the display bootstrap console lines (t~40 s)
+		 * that the rotating slots overwrite within seconds. */
+		{
+			static const unsigned boot_snap_at[] = { 45u, 60u, 90u, 120u, 240u, 400u, 600u, 900u };
+			for (unsigned bi = 0; bi < sizeof(boot_snap_at) / sizeof(boot_snap_at[0]); bi++) {
+				if (seconds == boot_snap_at[bi]) {
+					(void)tb375fc_diag_boot_snapshot(bi);
+					break;
+				}
+			}
+		}
 		bool do_flush = (seconds < 30u) ||
 		                (seconds < 120u && (seconds & 1u) == 0u) ||
 		                ((seconds % 30u) == 0u);

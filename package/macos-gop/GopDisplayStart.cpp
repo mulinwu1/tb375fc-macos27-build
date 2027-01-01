@@ -129,6 +129,11 @@ static OSData *tb710fu_display_edid(void)
 extern "C" void tb710fu_gop_meta_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
 
+/* One-word bootstrap checkpoint: 1 start .. 24 registered; 9x = early return, 100+n = IOSurface attempt n.
+ * Reported in tb710fu_gop_display_report() (GopDisplaySupport.cpp) as gopstage=. */
+extern "C" volatile uint32_t gTb375fcGopStage = 0;
+#define GOP_STAGE(v) (gTb375fcGopStage = (uint32_t)(v))
+
 namespace {
 volatile uint32_t gGopStarted = 0;
 const OSMetaClass *gLegacyParent = nullptr;
@@ -508,6 +513,7 @@ static void attach_gop_device_tree(IOService *provider)
         attached = provider->attachToParent(armIo, gIODTPlane);
     }
     OSSafeReleaseNULL(data);
+    GOP_STAGE(9);
     printf("TB710FU GopDisplay: /arm-io display-subsystem attach=%d phase=%u\n",
            attached ? 1 : 0, phase);
     armIo->release();
@@ -533,6 +539,7 @@ static bool wait_for_surface_root(void)
         /* Idempotent once the kext is loaded; re-requested each attempt so a
          * load issued before kextd was up is retried too. */
         OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
+        GOP_STAGE(100u + attempt);
         printf("TB710FU GopDisplay: IOSurface load=%x (attempt %u/%u)\n",
                loaded, attempt, attempts);
         OSDictionary *matching = OSDictionary::withCapacity(1);
@@ -544,6 +551,7 @@ static bool wait_for_surface_root(void)
         if (matching && list && matching->setObject(gIONameMatchKey, list)) {
             surface = IOService::waitForMatchingService(matching, 5000000000ULL);
         }
+        GOP_STAGE(surface ? 16 : 17);
         printf("TB710FU GopDisplay: IOSurfaceRoot=%p\n", (void *)surface);
         if (surface) {
             surface->release();
@@ -574,9 +582,11 @@ extern "C" void native_tb710fu_gop_display_start(void)
     uint32_t enabled = 1;
     PE_parse_boot_argn("tb375fc-gop", &enabled, sizeof(enabled));
     if (enabled != 1) {
+        GOP_STAGE(90);
         printf("TB710FU GopDisplay: disabled (boot with tb710fu-gop=1 to register the display)\n");
         return;
     }
+    GOP_STAGE(1);
     printf("TB710FU GopDisplay: start entry\n");
 
     /* The prelinked kernel already registers IOMobileFramebufferLegacy. Calling
@@ -600,9 +610,11 @@ extern "C" void native_tb710fu_gop_display_start(void)
         name->release();
     }
     uint32_t size = meta ? meta->getClassSize() : 0u;
+    GOP_STAGE(2);
     printf("TB710FU GopDisplay: IOMobileFramebufferLegacy meta=%p size=0x%x\n",
            (void *)meta, size);
     if (!meta || size != TB710FU_GOP_INSTANCE_SIZE) {
+        GOP_STAGE(91);
         printf("TB710FU GopDisplay: original class extent differs, display not registered\n");
         return;
     }
@@ -614,9 +626,11 @@ extern "C" void native_tb710fu_gop_display_start(void)
             break;
         }
     }
+    GOP_STAGE(2);
     printf("TB710FU GopDisplay: super=%s isIOService=%d\n",
            parent ? parent->getClassName() : "(null)", isIOService ? 1 : 0);
     if (!isIOService) {
+        GOP_STAGE(92);
         printf("TB710FU GopDisplay: original class is not an IOService subclass, display not registered\n");
         return;
     }
@@ -628,25 +642,31 @@ extern "C" void native_tb710fu_gop_display_start(void)
     uintptr_t slide = metaclass - (uintptr_t)TB710FU_GOP_METACLASS_VA;
     uintptr_t vtable = (uintptr_t)TB710FU_GOP_VTABLE_VA + slide;
     if (!legacyVtableLooksReviewed(vtable)) {
+        GOP_STAGE(93);
         printf("TB710FU GopDisplay: live vtable at %p (slide %p) failed validation, display not registered\n",
                (void *)vtable, (void *)slide);
         return;
     }
     gLegacyParent = meta;
     gLegacyVtable = vtable;
+    GOP_STAGE(3);
     printf("TB710FU GopDisplay: live vtable=%p (slide=%p, %u slots validated)\n",
            (void *)vtable, (void *)slide, TB710FU_GOP_SLOT_COUNT);
 
+    GOP_STAGE(4);
     printf("TB710FU GopDisplay: preModLoad\n");
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {
+        GOP_STAGE(94);
         printf("TB710FU GopDisplay: preModLoad failed\n");
         return;
     }
     tb710fu_gop_meta_init();
+    GOP_STAGE(5);
     printf("TB710FU GopDisplay: NativeLegacyDisplay metaclass installed\n");
     OSReturn status = OSMetaClass::postModLoad(handle);
     if (status != kOSReturnSuccess) {
+        GOP_STAGE(95);
         printf("TB710FU GopDisplay: postModLoad failed %x\n", status);
         return;
     }
@@ -657,26 +677,34 @@ extern "C" void native_tb710fu_gop_display_start(void)
     if (matching) {
         matching->release();
     }
+    GOP_STAGE(6);
     printf("TB710FU GopDisplay: IOResources=%p\n", (void *)resources);
     if (!resources) {
+        GOP_STAGE(96);
         printf("TB710FU GopDisplay: IOResources unavailable\n");
         return;
     }
+    GOP_STAGE(7);
     printf("TB710FU GopDisplay: publishing the GOP range\n");
     IOService *provider = publish_gop_memory(resources);
     if (!provider) {
+        GOP_STAGE(97);
         printf("TB710FU GopDisplay: GOP range unavailable, display not registered\n");
         resources->release();
         return;
     }
+    GOP_STAGE(8);
     printf("TB710FU GopDisplay: provider=%s %p\n", provider->getName(), (void *)provider);
     printf("TB710FU GopDisplay: attaching the display-subsystem node\n");
     attach_gop_device_tree(provider);
 
+    GOP_STAGE(10);
     printf("TB710FU GopDisplay: allocating NativeLegacyDisplay\n");
     IOService *display = native_legacy_display_allocate();
+    GOP_STAGE(11);
     printf("TB710FU GopDisplay: display=%p\n", (void *)display);
     if (!display) {
+        GOP_STAGE(98);
         printf("TB710FU GopDisplay: allocation failed\n");
         resources->release();
         return;
@@ -696,6 +724,7 @@ extern "C" void native_tb710fu_gop_display_start(void)
 
     printf("TB710FU GopDisplay: init\n");
     bool inited = display->init();
+    GOP_STAGE(inited ? 12 : 99);
     printf("TB710FU GopDisplay: init -> %d\n", inited ? 1 : 0);
     if (!inited) {
         display->release();
@@ -724,6 +753,7 @@ extern "C" void native_tb710fu_gop_display_start(void)
     OSData *edid = tb710fu_display_edid();
     if (edid) {
         bool published = display->setProperty("NativeDisplayEDID", edid);
+        GOP_STAGE(13);
         printf("TB710FU GopDisplay: NativeDisplayEDID %u bytes -> %d\n",
                (unsigned)edid->getLength(), published ? 1 : 0);
         edid->release();
@@ -735,6 +765,7 @@ extern "C" void native_tb710fu_gop_display_start(void)
 
     printf("TB710FU GopDisplay: attach\n");
     bool attached = display->attach(provider);
+    GOP_STAGE(14);
     printf("TB710FU GopDisplay: attach -> %d\n", attached ? 1 : 0);
     if (!attached) {
         display->release();
@@ -742,24 +773,30 @@ extern "C" void native_tb710fu_gop_display_start(void)
         return;
     }
 
+    GOP_STAGE(15);
     printf("TB710FU GopDisplay: waiting for IOSurfaceRoot\n");
     if (!wait_for_surface_root()) {
         /* pl95: never start()/registerService() with IOSurfaceRoot=0 - the
          * display would publish attributes CoreDisplay cannot back with
          * surfaces. Leave the provider attached (as every other failure path
          * here does) and the display unregistered. */
+        GOP_STAGE(19);
         printf("TB710FU GopDisplay: IOSurfaceRoot unavailable after retries, display not registered\n");
         display->release();
         resources->release();
         return;
     }
 
+    GOP_STAGE(20);
     printf("TB710FU GopDisplay: start\n");
     bool started = display->start(provider);
+    GOP_STAGE(started ? 21 : 22);
     printf("TB710FU GopDisplay: start -> %d\n", started ? 1 : 0);
     if (started) {
+        GOP_STAGE(23);
         printf("TB710FU GopDisplay: registerService\n");
         display->registerService();
+        GOP_STAGE(24);
         printf("TB710FU GopDisplay: registered\n");
     }
     display->release();

@@ -32,6 +32,8 @@ void tb375fc_diag_panic(const char *text);
 void tb375fc_diag_poll(void);
 int tb375fc_diag_flush(void);
 int tb375fc_diag_flush_sleepable(void);
+/* One fixed early-boot snapshot slot (0..11) at TB375FC_BOOT_LBA; does not rotate. */
+int tb375fc_diag_boot_snapshot(unsigned idx);
 void tb375fc_diag_sleep_ms(uint32_t ms);
 int tb375fc_diag_stop(void);
 uint32_t tb375fc_diag_last_error(void);

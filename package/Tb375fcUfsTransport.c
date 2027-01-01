@@ -364,7 +364,8 @@ static int dme(unsigned op, unsigned attr, uint32_t value, uint32_t *out)
 /* TB375FC TBKL flight-recorder slots: 2 x 9 blocks at the free tail of the tb_ipados
  * window (Tb375fcDiag.c TB375FC_LOG_LBA). One 4 KiB block per request. */
 #define TB375FC_LOG_FIRST_LBA 62400000u
-#define TB375FC_LOG_BLOCKS    18u
+/* 2 rotating slots (18 blocks) followed by 12 fixed early-boot snapshot slots (108 blocks). */
+#define TB375FC_LOG_BLOCKS    126u
 
 static int is_mrdump_log_range(uint8_t lun, uint32_t lba, uint32_t count)
 {

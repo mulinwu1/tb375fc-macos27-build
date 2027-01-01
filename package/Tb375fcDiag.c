@@ -31,6 +31,12 @@ void tb375fc_diag_fb_yield(void);
  * these 18 blocks (62400000..62400017). */
 #define TB375FC_LOG_LBA  62400000u
 #define TB375FC_LOG_END  62400018u
+/* Boot-phase snapshots: one fixed slot per early-boot sample (t = 45..900 s), so the
+ * display bootstrap console lines of the first seconds survive the rotating overwrite of
+ * the two regular slots. 12 x 9 blocks right after them, readable from Android the same way. */
+#define TB375FC_BOOT_LBA   62400018u
+#define TB375FC_BOOT_SLOTS 12u
+#define TB375FC_BOOT_END   (TB375FC_BOOT_LBA + TB375FC_BOOT_SLOTS * TB375FC_DIAG_SLOT_BLOCKS)
 #define BLOCK       TB375FC_DIAG_BLOCK
 #define LOG_BYTES   TB375FC_DIAG_LOG_BYTES
 #define LOG_BLOCK   TB375FC_DIAG_SLOT_BLOCK
@@ -58,7 +64,7 @@ void tb375fc_diag_fb_yield(void);
 _Static_assert(LOG_BLOCK >= 12u * 5291u, "overlaps screenshot slots");
 _Static_assert(LOG_BLOCK + 2u * SLOT_BLOCKS <= 64512u, "overlaps UEFI log");
 _Static_assert(LOG_BYTES == (SLOT_BLOCKS - 1u) * BLOCK, "log slot size");
-_Static_assert(TB375FC_LOG_END <= 62410744u, "log slots outside tb_ipados window");
+_Static_assert(TB375FC_BOOT_END <= 62410744u, "log slots outside tb_ipados window");
 
 static uint32_t list[256] ALIGN_DMA;
 static uint8_t command[2048] ALIGN_DMA;
@@ -301,8 +307,8 @@ static void absorb_uic_error(void)
 static int __attribute__((unused)) write_permitted(uint32_t lba, uint32_t blocks)
 {
     return blocks == 1 && lba >= TB375FC_LOG_LBA &&
-        (uint64_t)lba + blocks <= (uint64_t)TB375FC_LOG_LBA + 2u * SLOT_BLOCKS &&
-        (uint64_t)lba + blocks <= (uint64_t)TB375FC_LOG_END;
+        (uint64_t)lba + blocks <= (uint64_t)TB375FC_BOOT_END &&
+        (uint64_t)lba + blocks <= (uint64_t)TB375FC_BOOT_END;
 }
 
 static int dma_extent(void *p, size_t n, uint64_t *pa)
@@ -619,7 +625,49 @@ static int write_mrdump_block_retry(uint32_t lba, const void *in, int allow_slee
     return rc;
 }
 
-static int diag_flush_internal(int allow_sleep)
+/* Builds the console/msgbuf/gpu tails into snapshot[] and returns the byte length.
+ * Caller holds ring_lock. */
+static uint32_t build_snapshot(uint32_t *flags, uint64_t *count)
+{
+    *count = total + log_total;
+    int wrapped = total > CON_BYTES || log_total > MSG_BYTES || gpu_total > GPU_BYTES;
+    uint32_t len = snapshot_stream(0, "--- console ---\n", ring, total, CON_BYTES);
+    len = snapshot_stream(len, "\n--- msgbuf ---\n", log_ring, log_total, MSG_BYTES);
+    len = snapshot_stream(len, "\n--- gpu ---\n", gpu_ring, gpu_total, GPU_BYTES);
+    *flags = (__atomic_load_n(&panic_seen, __ATOMIC_RELAXED) ? 1u : 0u) | (wrapped ? 2u : 0u);
+    return len;
+}
+
+/* Writes one TBKL record (header block last) at base; caller holds io_lock. */
+static int write_snapshot_record(uint32_t base, uint32_t next, uint32_t len, uint64_t count,
+                                 uint32_t flags, uint64_t now, uint32_t previous_error,
+                                 int allow_sleep)
+{
+    zero(bounce, BLOCK);
+    int result = write_mrdump_block_retry(base, bounce, allow_sleep);
+    for (uint32_t off = 0; !result && off < len; off += BLOCK) {
+        zero(bounce, BLOCK);
+        uint32_t n = len - off < BLOCK ? len - off : BLOCK;
+        for (uint32_t i = 0; i < n; i++) bounce[i] = snapshot[off + i];
+        result = write_mrdump_block_retry(base + 1u + off / BLOCK, bounce, allow_sleep);
+    }
+    if (!result) {
+        zero(bounce, BLOCK);
+        put32(bounce, TB375FC_DIAG_MAGIC); put32(bounce + 4, 1); put32(bounce + 8, next);
+        put32(bounce + 12, elapsed_ms(now)); put32(bounce + 16, len);
+        put32(bounce + 20, crc32(snapshot, len));
+        put32(bounce + 24, flags);
+        put32(bounce + 28, writes); put32(bounce + 32, errors);
+        put32(bounce + 36, __atomic_load_n(&dropped, __ATOMIC_RELAXED));
+        put32(bounce + 40, (uint32_t)count); put32(bounce + 44, (uint32_t)(count >> 32));
+        put32(bounce + 48, (uint32_t)boot_counter); put32(bounce + 52, (uint32_t)(boot_counter >> 32));
+        put32(bounce + 56, previous_error); put32(bounce + 60, crc32(bounce, 60));
+        result = write_mrdump_block_retry(base, bounce, allow_sleep);
+    }
+    return result;
+}
+
+static int diag_flush_common(int allow_sleep, int boot_index)
 {
     if (!__atomic_load_n(&enabled, __ATOMIC_ACQUIRE)) return -(int)tb375fc_diag_last_error();
     if (!try_lock(&io_lock)) return -(int)TB375FC_DIAG_BUSY;
@@ -632,41 +680,36 @@ static int diag_flush_internal(int allow_sleep)
         irq_restore(irq); unlock(&io_lock);
         return -(int)TB375FC_DIAG_BUSY;
     }
-    uint64_t count = total + log_total;
-    int wrapped = total > CON_BYTES || log_total > MSG_BYTES || gpu_total > GPU_BYTES;
-    uint32_t len = snapshot_stream(0, "--- console ---\n", ring, total, CON_BYTES);
-    len = snapshot_stream(len, "\n--- msgbuf ---\n", log_ring, log_total, MSG_BYTES);
-    len = snapshot_stream(len, "\n--- gpu ---\n", gpu_ring, gpu_total, GPU_BYTES);
+    uint32_t flags = 0; uint64_t count = 0;
+    uint32_t len = build_snapshot(&flags, &count);
     unlock(&ring_lock); irq_restore(irq);
 
     uint64_t now = ticks();
-    uint32_t next = seq + 1u, base = TB375FC_LOG_LBA + (next & 1u) * SLOT_BLOCKS;
     uint32_t previous_error = __atomic_load_n(&error_code, __ATOMIC_RELAXED);
-    zero(bounce, BLOCK);
-    int result = write_mrdump_block_retry(base, bounce, allow_sleep); /* invalidate target, keep other slot intact */
-    for (uint32_t off = 0; !result && off < len; off += BLOCK) {
-        zero(bounce, BLOCK);
-        uint32_t n = len - off < BLOCK ? len - off : BLOCK;
-        for (uint32_t i = 0; i < n; i++) bounce[i] = snapshot[off + i];
-        result = write_mrdump_block_retry(base + 1u + off / BLOCK, bounce, allow_sleep);
+    int result;
+    if (boot_index < 0) {
+        uint32_t next = seq + 1u, base = TB375FC_LOG_LBA + (next & 1u) * SLOT_BLOCKS;
+        result = write_snapshot_record(base, next, len, count, flags, now, previous_error, allow_sleep);
+        if (!result) { seq = next; __atomic_store_n(&error_code, 0u, __ATOMIC_RELAXED); }
+    } else {
+        uint32_t base = TB375FC_BOOT_LBA + (uint32_t)boot_index * SLOT_BLOCKS;
+        result = write_snapshot_record(base, seq, len, count, flags, now, previous_error, allow_sleep);
     }
-    if (!result) {
-        zero(bounce, BLOCK);
-        put32(bounce, TB375FC_DIAG_MAGIC); put32(bounce + 4, 1); put32(bounce + 8, next);
-        put32(bounce + 12, elapsed_ms(now)); put32(bounce + 16, len);
-        put32(bounce + 20, crc32(snapshot, len));
-        put32(bounce + 24, (__atomic_load_n(&panic_seen, __ATOMIC_RELAXED) ? 1u : 0u) | (wrapped ? 2u : 0u));
-        put32(bounce + 28, writes); put32(bounce + 32, errors);
-        put32(bounce + 36, __atomic_load_n(&dropped, __ATOMIC_RELAXED));
-        put32(bounce + 40, (uint32_t)count); put32(bounce + 44, (uint32_t)(count >> 32));
-        put32(bounce + 48, (uint32_t)boot_counter); put32(bounce + 52, (uint32_t)(boot_counter >> 32));
-        put32(bounce + 56, previous_error); put32(bounce + 60, crc32(bounce, 60));
-        result = write_mrdump_block_retry(base, bounce, allow_sleep); /* only now is this slot a valid record */
-    }
-    if (!result) { seq = next; __atomic_store_n(&error_code, 0u, __ATOMIC_RELAXED); }
     last_flush = ticks();
     unlock(&io_lock);
     return result;
+}
+
+static int diag_flush_internal(int allow_sleep)
+{
+    return diag_flush_common(allow_sleep, -1);
+}
+
+/* Early-boot snapshots (one fixed slot per index) so the first seconds survive. */
+int tb375fc_diag_boot_snapshot(unsigned idx)
+{
+    if (idx >= TB375FC_BOOT_SLOTS) return -(int)TB375FC_DIAG_POLICY;
+    return diag_flush_common(1, (int)idx);
 }
 
 int tb375fc_diag_flush(void)

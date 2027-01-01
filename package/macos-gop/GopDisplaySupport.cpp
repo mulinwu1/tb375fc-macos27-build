@@ -41,6 +41,9 @@ extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 #include "GopDisplayTraits.h"
 #include "Tb375fcBacklightStub.h"
 
+/* GopDisplayStart.cpp: one-word bootstrap checkpoint (24 = registered). */
+extern "C" volatile uint32_t gTb375fcGopStage;
+
 namespace {
 /* IOMobileFramebufferLegacy instance +0x2380 (26C5035r): the word
  * set_hotPlug_state_gated() stores and get_digital_out_state_gated() reads. */
@@ -1265,6 +1268,7 @@ extern "C" void tb710fu_gop_display_report(void)
            (unsigned long long)gVsyncObs[0], (unsigned long long)gVsyncObs[1],
            (unsigned long long)gVsyncObs[2], (unsigned long long)gVsyncObs[3],
            (unsigned long long)gVsyncObs[4], (unsigned long long)gVsyncObs[5]);
+    printf("TB710FU GopDisplay: gopstage=%u\n", (unsigned)gTb375fcGopStage);
     /* What the panel and the controller actually latch, next to what the driver reported above. */
     native_legacy_report_vblank();
     native_legacy_report_panel_timing();
