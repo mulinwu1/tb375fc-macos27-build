@@ -100,6 +100,12 @@ persistent_data = true
 # "root power domain not yet available: 19" and launchd then blocked reading
 # security.mac.img4.ignition_blob (devloop 20261109T114334Z).
 "sleep-disabled" = 1
+# XNU sizes its vnode table at early boot from the /defaults property "kern.maxvnodes"
+# (bsd/dev/unix_startup.c: desiredvnodes = sane_size/64K + 1024, or this property when present).
+# On this ADT sane_size leaves it at the 1024 minimum, and the full macOS 27.3 userland fills the
+# table after ~40 min ("vnode: table is full", 1024 desired/1024 numvnodes/0 free, memorystatus
+# vnode-limit kills). Size it like a 4 GiB Mac: 4 GiB / 64 KiB + 1024 = 66560.
+"kern.maxvnodes" = 66560
 
 [adt.chosen.u32]
 # No CTRR on MT6897: kernel text stays writable by hardware, which XNU must be told (iBoot writes this
