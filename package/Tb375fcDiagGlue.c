@@ -650,14 +650,16 @@ poll_thread(__unused void *param, __unused wait_result_t wr)
 		if (seconds && seconds % 30 == 0) {
 			report_waits(seconds);
 		}
-		if (seconds == 120u || seconds == 300u ||
-		    (seconds >= 600u && (seconds % 600u) == 0u)) {
-			if (tb710fu_gop_display_report) tb710fu_gop_display_report();
-		}
 		IOSleep(1000);
 		/* Flush every 1s for 0..29s, every 2s for 30..119s, then every 30s to avoid
 		 * contending with APFS on Tb375fcUfs io_lock during steady-state desktop use.
 		 * Panics still flush immediately via tb375fc_glue_panic(). */
+		/* Dump the GOP display/scanout counters immediately before a flush so the
+		 * 8 KiB console tail still holds them: a call between flushes was overwritten
+		 * before the next snapshot (t=600/1200 reports never reached the disk). */
+		if (seconds >= 60u && (seconds % 60u) == 0u) {
+			if (tb710fu_gop_display_report) tb710fu_gop_display_report();
+		}
 		bool do_flush = (seconds < 30u) ||
 		                (seconds < 120u && (seconds & 1u) == 0u) ||
 		                ((seconds % 30u) == 0u);
