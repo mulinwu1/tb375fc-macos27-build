@@ -41,6 +41,12 @@ static uint32_t g_first_lba = 0;
 static uint32_t g_win_blocks = 0;
 static bool     g_opened = false;
 
+/* Bring-up diagnostics (2027-01-01): rate-limited status + sampled write-through verification. */
+static uint32_t g_vlock = 0;
+static uint8_t  g_vbuf[4096];
+static uint8_t  g_selftest_a[65536];
+static uint64_t g_wcalls, g_wblocks, g_wfail, g_syncs, g_sfail, g_vruns, g_vfail, g_stat_next_w = 2048u;
+
 static uint32_t rd_le32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -78,6 +84,63 @@ static int ufs_sync_retry(void)
         if (rc != -(int)TB375FC_UFS_BUSY || r >= kBusyRetries) return rc;
         IOSleep(1);
     }
+}
+
+static void log_cmd_diag(const char *what, uint32_t lba, uint32_t count, int fua, int rc)
+{
+    uint32_t d[6] = {0, 0, 0, 0, 0, 0};
+    tb375fc_ufs_get_last_cmd_diag(d);
+    IOLog("Tb375fcPersistStore(iPadOS27): %s lba=%u count=%u fua=%d rc=%d ocs=%u resp0=0x%x scsi=%u key=%u asc=0x%x ascq=0x%x\n",
+          what, lba, count, fua, rc, d[0], d[1], d[2], d[3], d[4], d[5]);
+}
+
+static int reset_requested(void)
+{
+    uint32_t v = 0;
+    return PE_parse_boot_argn("data-reset", &v, sizeof(v)) && (v == 1u || v == 2u);
+}
+
+static uint8_t selftest_byte(uint32_t i, uint8_t seed)
+{
+    return (uint8_t)(((i * 131u) ^ (i >> 7) ^ (i >> 15) ^ seed) & 0xffu);
+}
+
+/* Raw transport self-test on the last 32 blocks of the window (fresh/reset boots only: all overlay
+ * bits are about to be cleared, so the pages carry no live data). FUA=1 writes, read back, compare. */
+static void raw_selftest(uint32_t first_lba, uint32_t window_blocks)
+{
+    if (window_blocks < 64u) return;
+    const uint32_t rel = window_blocks - 32u;
+    const uint32_t lba = first_lba + rel;
+    unsigned passes_ok = 0;
+    for (unsigned pass = 0; pass < 2u; ++pass) {
+        const uint8_t seed = (uint8_t)(pass ? 0x5au : 0xa5u);
+        unsigned ok = 1;
+        for (unsigned chunk = 0; chunk < 2u && ok; ++chunk) {
+            for (uint32_t i = 0; i < 65536u; ++i) g_selftest_a[i] = selftest_byte(chunk * 65536u + i, seed);
+            int wrc = tb375fc_ufs_write_blocks(lba + chunk * 16u, 16u, g_selftest_a, 1);
+            if (wrc != 0) { ok = 0; log_cmd_diag("SELFTEST write FAILED", lba + chunk * 16u, 16u, 1, wrc); }
+        }
+        for (unsigned chunk = 0; chunk < 2u && ok; ++chunk) {
+            for (uint32_t k = 0; k < 16u && ok; ++k) {
+                const uint32_t vlba = lba + chunk * 16u + k;
+                int rrc = ufs_read_retry(vlba, 1u, g_vbuf);
+                if (rrc != 0) { ok = 0; log_cmd_diag("SELFTEST read FAILED", vlba, 1u, 1, rrc); break; }
+                for (uint32_t i = 0; i < 4096u; ++i) {
+                    uint8_t want = selftest_byte((chunk * 16u + k) * 4096u + i, seed);
+                    if (g_vbuf[i] != want) {
+                        IOLog("Tb375fcPersistStore(iPadOS27): SELFTEST MISMATCH pass=%u lba=%u off=%u got=%02x want=%02x\n",
+                              pass, vlba, i, g_vbuf[i], want);
+                        ok = 0;
+                        break;
+                    }
+                }
+            }
+        }
+        if (ok) ++passes_ok;
+    }
+    IOLog("Tb375fcPersistStore(iPadOS27): SELFTEST 32blk rel=%u/%u passes_ok=%u/2 fua=1\n",
+          rel, window_blocks, passes_ok);
 }
 
 static uint32_t count_nonzero(const uint8_t *buf, size_t n)
@@ -242,6 +305,9 @@ int native_ufs_store_open(uint64_t window_blocks, uint64_t *first_lba_out, const
           mode, (mode == 2u) ? "RW" : "RO-PROBE",
           chosen_first, (uint32_t)(end_lba_excl - 1ULL), g_win_blocks, hdr_sig,
           sample_nz[0], sample_nz[1], sample_nz[2], sample_nz[3], sample_nz[4]);
+    if (mode == 2u && reset_requested()) {
+        raw_selftest(chosen_first, (uint32_t)window_blocks);
+    }
     return 1;
 }
 
@@ -271,21 +337,57 @@ static int store_write_common(uint64_t rel_block, uint32_t count, const void *sr
     if (!g_opened || g_mode != 2u || !src || !count || rel_block >= g_win_blocks || count > g_win_blocks - rel_block) {
         return 0;
     }
-    const uint8_t *p = static_cast<const uint8_t *>(src);
-    uint32_t lba = g_first_lba + (uint32_t)rel_block;
+    const uint8_t *base = static_cast<const uint8_t *>(src);
+    const uint32_t first_lba = g_first_lba + (uint32_t)rel_block;
+    const uint8_t *p = base;
+    uint32_t lba = first_lba;
     uint32_t rem = count;
     while (rem > 0u) {
         uint32_t chunk = (rem > TB375FC_UFS_MAX_BLOCKS) ? TB375FC_UFS_MAX_BLOCKS : rem;
         int rc = ufs_write_retry(lba, chunk, p, fua);
         if (rc != 0) {
-            IOLog("Tb375fcPersistStore(iPadOS27): write(fua=%d) failed lba=%u count=%u rc=%d\n", fua, lba, chunk, rc);
+            uint64_t nf = __atomic_add_fetch(&g_wfail, 1u, __ATOMIC_RELAXED);
+            if (nf <= 12u || (nf & 63u) == 0u) log_cmd_diag("write FAILED", lba, chunk, fua, rc);
             return 0;
         }
         lba += chunk;
         p += (size_t)chunk * 4096u;
         rem -= chunk;
     }
+    uint64_t nw = __atomic_add_fetch(&g_wcalls, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_wblocks, count, __ATOMIC_RELAXED);
     __atomic_fetch_add(&native_data_persist_writes, count, __ATOMIC_RELAXED);
+
+    /* Every 64th write: read back the first and last block just written and compare. */
+    if ((nw & 63u) == 0u && __sync_lock_test_and_set(&g_vlock, 1u) == 0u) {
+        for (unsigned which = 0; which < 2u; ++which) {
+            const uint32_t vlba = which ? (first_lba + count - 1u) : first_lba;
+            const uint8_t *want = base + (size_t)(vlba - first_lba) * 4096u;
+            __atomic_fetch_add(&g_vruns, 1u, __ATOMIC_RELAXED);
+            int rrc = ufs_read_retry(vlba, 1u, g_vbuf);
+            if (rrc != 0) {
+                uint64_t nf = __atomic_add_fetch(&g_vfail, 1u, __ATOMIC_RELAXED);
+                if (nf <= 12u || (nf & 63u) == 0u) log_cmd_diag("VERIFY READ FAILED", vlba, 1u, fua, rrc);
+                continue;
+            }
+            if (memcmp(g_vbuf, want, 4096u) != 0) {
+                uint64_t nf = __atomic_add_fetch(&g_vfail, 1u, __ATOMIC_RELAXED);
+                unsigned off = 0;
+                while (off < 4096u && g_vbuf[off] == want[off]) ++off;
+                if (nf <= 12u || (nf & 63u) == 0u)
+                    IOLog("Tb375fcPersistStore(iPadOS27): VERIFY MISMATCH lba=%u fua=%d off=%u got=%02x%02x%02x%02x want=%02x%02x%02x%02x vruns=%llu vfail=%llu\n",
+                          vlba, fua, off, g_vbuf[off], g_vbuf[(off + 1u) & 4095u], g_vbuf[(off + 2u) & 4095u],
+                          g_vbuf[(off + 3u) & 4095u], want[off], want[(off + 1u) & 4095u], want[(off + 2u) & 4095u],
+                          want[(off + 3u) & 4095u], g_vruns, nf);
+            }
+        }
+        __sync_lock_release(&g_vlock);
+    }
+    if (nw >= g_stat_next_w) {
+        g_stat_next_w = nw + 2048u;
+        IOLog("Tb375fcPersistStore(iPadOS27): STAT wcall=%llu wblk=%llu sync=%llu wfail=%llu sfail=%llu vruns=%llu vfail=%llu\n",
+              g_wcalls, g_wblocks, g_syncs, g_wfail, g_sfail, g_vruns, g_vfail);
+    }
     return 1;
 }
 
@@ -304,10 +406,15 @@ int native_ufs_store_sync(void)
     if (!g_opened || g_mode != 2u) return 0;
     int rc = ufs_sync_retry();
     if (rc != 0) {
-        IOLog("Tb375fcPersistStore(iPadOS27): sync_cache failed rc=%d\n", rc);
+        uint64_t nf = __atomic_add_fetch(&g_sfail, 1u, __ATOMIC_RELAXED);
+        if (nf <= 12u || (nf & 63u) == 0u) log_cmd_diag("sync_cache FAILED", 0u, 0u, 0, rc);
         return 0;
     }
+    uint64_t ns = __atomic_add_fetch(&g_syncs, 1u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&native_data_persist_syncs, 1, __ATOMIC_RELAXED);
+    if ((ns & 255u) == 0u)
+        IOLog("Tb375fcPersistStore(iPadOS27): STAT wcall=%llu wblk=%llu sync=%llu wfail=%llu sfail=%llu vruns=%llu vfail=%llu\n",
+              g_wcalls, g_wblocks, g_syncs, g_wfail, g_sfail, g_vruns, g_vfail);
     return 1;
 }
 
