@@ -66,7 +66,7 @@ volatile uint64_t native_data_io_reads = 0, native_data_io_read_bytes = 0, nativ
                   native_data_flushes = 0, native_data_flush_ticks = 0, native_data_flush_blocks = 0, native_data_timer_flushes = 0;
 volatile uint32_t native_data_write_back = 0;
 // TB375FC local diagnostics (rate-limited prints; no logic change).
-static uint64_t dbg_requests, dbg_store_errs, dbg_short_io;
+static uint64_t dbg_requests, dbg_store_errs, dbg_short_io, dbg_rw_reject, dbg_ro_req;
 volatile uint64_t native_data_persist_pages = 0, native_data_persist_loaded = 0, native_data_persist_writes = 0,
                   native_data_persist_syncs = 0, native_data_persist_errors = 0, native_data_persist_first_lba = 0,
                   native_data_persist_present = 0;
@@ -269,6 +269,18 @@ public:
         persist::Open result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested())
                                                           : persist::Open::Failed;
         native_data_persist_header = static_cast<uint32_t>(overlay.header);
+        IOLog("NativeRamBlock: open result=%d header=%u pages=%llu reset=%d\n",
+              (int)result, overlay.header, pages, discardRequested() ? 1 : 0);
+        if (mode == 2 && (result == persist::Open::Kept || result == persist::Open::Failed)) {
+          uint32_t ar = 0;
+          if (PE_parse_boot_argn("data-autoreset", &ar, sizeof ar) && ar == 1) {
+            IOLog("NativeRamBlock: RESUME FAILED result=%d header=%u -> auto fresh reset\n",
+                  (int)result, overlay.header);
+            result = overlay.open(ops, pages, seedHash, false, overlayBits, true);
+            native_data_persist_header = static_cast<uint32_t>(overlay.header);
+            IOLog("NativeRamBlock: auto fresh open result=%d header=%u\n", (int)result, overlay.header);
+          }
+        }
         if (result == persist::Open::Failed) {
           native_data_persist_state = 4;
           overlay.active = false;
@@ -535,12 +547,20 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
         done+=got;if(got!=n)break;
       }
       __atomic_fetch_add(&native_ram_block_reads,1,__ATOMIC_RELAXED);
+      const uint64_t rr = __atomic_add_fetch(&dbg_ro_req, 1, __ATOMIC_RELAXED);
+      if ((rr & 2047) == 0)
+        IOLog("NativeRamBlock: STAT-RO req=%llu state=%u header=%u present=%llu direct=%d\n",
+              rr, native_data_persist_state, native_data_persist_header, native_data_persist_present, direct ? 1 : 0);
       IOReturn early=done==bytes?kIOReturnSuccess:kIOReturnIOError;
       if(early)__atomic_fetch_add(&native_ram_block_failures,1,__ATOMIC_RELAXED);
       IOLockUnlock(gate);
       completion->action(completion->target,completion->parameter,early,done);
       return kIOReturnSuccess;
     }
+    const uint64_t rej = __atomic_add_fetch(&dbg_rw_reject, 1, __ATOMIC_RELAXED);
+    if (rej <= 8 || (rej & 255) == 0)
+      IOLog("NativeRamBlock: NOTREADY-WRITE #%llu state=%u header=%u present=%llu\n",
+            rej, native_data_persist_state, native_data_persist_header, native_data_persist_present);
     IOLockUnlock(gate);return kIOReturnNotReady;
   }
   if(sparse.pages||isBig){

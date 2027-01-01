@@ -90,7 +90,7 @@ static void log_cmd_diag(const char *what, uint32_t lba, uint32_t count, int fua
 {
     uint32_t d[6] = {0, 0, 0, 0, 0, 0};
     tb375fc_ufs_get_last_cmd_diag(d);
-    IOLog("Tb375fcPersistStore(iPadOS27): %s lba=%u count=%u fua=%d rc=%d ocs=%u resp0=0x%x scsi=%u key=%u asc=0x%x ascq=0x%x\n",
+    IOLog("Tb375fcPersistStore(macOS27): %s lba=%u count=%u fua=%d rc=%d ocs=%u resp0=0x%x scsi=%u key=%u asc=0x%x ascq=0x%x\n",
           what, lba, count, fua, rc, d[0], d[1], d[2], d[3], d[4], d[5]);
 }
 
@@ -129,7 +129,7 @@ static void raw_selftest(uint32_t first_lba, uint32_t window_blocks)
                 for (uint32_t i = 0; i < 4096u; ++i) {
                     uint8_t want = selftest_byte((chunk * 16u + k) * 4096u + i, seed);
                     if (g_vbuf[i] != want) {
-                        IOLog("Tb375fcPersistStore(iPadOS27): SELFTEST MISMATCH pass=%u lba=%u off=%u got=%02x want=%02x\n",
+                        IOLog("Tb375fcPersistStore(macOS27): SELFTEST MISMATCH pass=%u lba=%u off=%u got=%02x want=%02x\n",
                               pass, vlba, i, g_vbuf[i], want);
                         ok = 0;
                         break;
@@ -139,7 +139,7 @@ static void raw_selftest(uint32_t first_lba, uint32_t window_blocks)
         }
         if (ok) ++passes_ok;
     }
-    IOLog("Tb375fcPersistStore(iPadOS27): SELFTEST 32blk rel=%u/%u passes_ok=%u/2 fua=1\n",
+    IOLog("Tb375fcPersistStore(macOS27): SELFTEST 32blk rel=%u/%u passes_ok=%u/2 fua=1\n",
           rel, window_blocks, passes_ok);
 }
 
@@ -225,12 +225,12 @@ unsigned native_ufs_store_gpt_check(void)
     IOFree(blk, 4096);
     if (!found || !found_ipados) return 5u;
     if (ud_first != kUserdataFirstLba || ud_last != kUserdataLastLba) {
-        IOLog("Tb375fcPersistStore(iPadOS27): GPT userdata mismatch got=[%llu..%llu] want=[%u..%u]\n",
+        IOLog("Tb375fcPersistStore(macOS27): GPT userdata mismatch got=[%llu..%llu] want=[%u..%u]\n",
               ud_first, ud_last, kUserdataFirstLba, kUserdataLastLba);
         return 6u;
     }
     if (ip_first != kIpadOsFirstLba || ip_last != kIpadOsLastLba) {
-        IOLog("Tb375fcPersistStore(iPadOS27): GPT tb_ipados mismatch got=[%llu..%llu] want=[%u..%u]\n",
+        IOLog("Tb375fcPersistStore(macOS27): GPT tb_ipados mismatch got=[%llu..%llu] want=[%u..%u]\n",
               ip_first, ip_last, kIpadOsFirstLba, kIpadOsLastLba);
         return 7u;
     }
@@ -290,7 +290,7 @@ int native_ufs_store_open(uint64_t window_blocks, uint64_t *first_lba_out, const
     if (mode == 2u) {
         int wrc = tb375fc_ufs_set_write_window(2u, chosen_first, (uint32_t)window_blocks);
         if (wrc != 0) {
-            IOLog("Tb375fcPersistStore(iPadOS27): set_write_window failed rc=%d\n", wrc);
+            IOLog("Tb375fcPersistStore(macOS27): set_write_window failed rc=%d\n", wrc);
             if (why_out) *why_out = "set_write_window rejected";
             return 0;
         }
@@ -301,7 +301,7 @@ int native_ufs_store_open(uint64_t window_blocks, uint64_t *first_lba_out, const
     g_win_blocks = (uint32_t)window_blocks;
     g_opened = true;
     if (first_lba_out) *first_lba_out = chosen_first;
-    IOLog("Tb375fcPersistStore(iPadOS27): OPEN mode=%u (%s) lba=[%u..%u] blocks=%u gpt=0 hdr='%s' sample_nz=(%u,%u,%u,%u,%u)\n",
+    IOLog("Tb375fcPersistStore(macOS27): OPEN mode=%u (%s) lba=[%u..%u] blocks=%u gpt=0 hdr='%s' sample_nz=(%u,%u,%u,%u,%u)\n",
           mode, (mode == 2u) ? "RW" : "RO-PROBE",
           chosen_first, (uint32_t)(end_lba_excl - 1ULL), g_win_blocks, hdr_sig,
           sample_nz[0], sample_nz[1], sample_nz[2], sample_nz[3], sample_nz[4]);
@@ -322,7 +322,7 @@ int native_ufs_store_read(uint64_t rel_block, uint32_t count, void *dst)
         uint32_t chunk = (count > TB375FC_UFS_MAX_BLOCKS) ? TB375FC_UFS_MAX_BLOCKS : count;
         int rc = ufs_read_retry(lba, chunk, p);
         if (rc != 0) {
-            IOLog("Tb375fcPersistStore(iPadOS27): read failed lba=%u count=%u rc=%d\n", lba, chunk, rc);
+            IOLog("Tb375fcPersistStore(macOS27): read failed lba=%u count=%u rc=%d\n", lba, chunk, rc);
             return 0;
         }
         lba += chunk;
@@ -375,7 +375,7 @@ static int store_write_common(uint64_t rel_block, uint32_t count, const void *sr
                 unsigned off = 0;
                 while (off < 4096u && g_vbuf[off] == want[off]) ++off;
                 if (nf <= 12u || (nf & 63u) == 0u)
-                    IOLog("Tb375fcPersistStore(iPadOS27): VERIFY MISMATCH lba=%u fua=%d off=%u got=%02x%02x%02x%02x want=%02x%02x%02x%02x vruns=%llu vfail=%llu\n",
+                    IOLog("Tb375fcPersistStore(macOS27): VERIFY MISMATCH lba=%u fua=%d off=%u got=%02x%02x%02x%02x want=%02x%02x%02x%02x vruns=%llu vfail=%llu\n",
                           vlba, fua, off, g_vbuf[off], g_vbuf[(off + 1u) & 4095u], g_vbuf[(off + 2u) & 4095u],
                           g_vbuf[(off + 3u) & 4095u], want[off], want[(off + 1u) & 4095u], want[(off + 2u) & 4095u],
                           want[(off + 3u) & 4095u], g_vruns, nf);
@@ -385,7 +385,7 @@ static int store_write_common(uint64_t rel_block, uint32_t count, const void *sr
     }
     if (nw >= g_stat_next_w) {
         g_stat_next_w = nw + 2048u;
-        IOLog("Tb375fcPersistStore(iPadOS27): STAT wcall=%llu wblk=%llu sync=%llu wfail=%llu sfail=%llu vruns=%llu vfail=%llu\n",
+        IOLog("Tb375fcPersistStore(macOS27): STAT wcall=%llu wblk=%llu sync=%llu wfail=%llu sfail=%llu vruns=%llu vfail=%llu\n",
               g_wcalls, g_wblocks, g_syncs, g_wfail, g_sfail, g_vruns, g_vfail);
     }
     return 1;
@@ -413,7 +413,7 @@ int native_ufs_store_sync(void)
     uint64_t ns = __atomic_add_fetch(&g_syncs, 1u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&native_data_persist_syncs, 1, __ATOMIC_RELAXED);
     if ((ns & 255u) == 0u)
-        IOLog("Tb375fcPersistStore(iPadOS27): STAT wcall=%llu wblk=%llu sync=%llu wfail=%llu sfail=%llu vruns=%llu vfail=%llu\n",
+        IOLog("Tb375fcPersistStore(macOS27): STAT wcall=%llu wblk=%llu sync=%llu wfail=%llu sfail=%llu vruns=%llu vfail=%llu\n",
               g_wcalls, g_wblocks, g_syncs, g_wfail, g_sfail, g_vruns, g_vfail);
     return 1;
 }
