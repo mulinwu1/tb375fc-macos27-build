@@ -36,6 +36,8 @@ __attribute__((weak)) extern volatile uint32_t armcpu_smp_running;
 __attribute__((weak)) extern volatile uint32_t armcpu_smp_step[16];
 __attribute__((weak)) extern volatile uint32_t armcpu_smp_fail[16];
 __attribute__((weak)) extern volatile uint32_t armcpu_core_sgi[16];
+/* GopDisplaySupport.cpp (same kernel link): full display/scanout counter dump. */
+__attribute__((weak)) extern void tb710fu_gop_display_report(void);
 
 /*
  * Watchdog lifetime. stage0 armed TOPRGU (~30 s, LK's mode bits); UEFI's Tb375fcDiagDxe pets it until
@@ -647,6 +649,10 @@ poll_thread(__unused void *param, __unused wait_result_t wr)
 		}
 		if (seconds && seconds % 30 == 0) {
 			report_waits(seconds);
+		}
+		if (seconds == 120u || seconds == 300u ||
+		    (seconds >= 600u && (seconds % 600u) == 0u)) {
+			if (tb710fu_gop_display_report) tb710fu_gop_display_report();
 		}
 		IOSleep(1000);
 		/* Flush every 1s for 0..29s, every 2s for 30..119s, then every 30s to avoid
