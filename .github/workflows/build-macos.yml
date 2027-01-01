@@ -257,13 +257,60 @@ jobs:
           ls -l "$RUNNER_TEMP/original-trust.bundle"
           shasum -a 256 "$RUNNER_TEMP/original-trust.bundle"
 
+      - name: Add the owner apfs_boot_util shim and owner trust module
+        working-directory: framework
+        run: |
+          mkdir -p "$RUNNER_TEMP/bootshim-root/bootshim"
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          xcrun --sdk macosx clang -target arm64e-apple-macos27.0 -isysroot "$SDK" -O2 -Wall -Werror \
+            scripts/macos-boot-shims/apfs_boot_util.c -o "$RUNNER_TEMP/bootshim-root/bootshim/apfs_boot_util"
+          codesign --force --sign - --pagesize 4096 --identifier org.unixnu.apfs_boot_util \
+            "$RUNNER_TEMP/bootshim-root/bootshim/apfs_boot_util"
+          python3 scripts/addon-add-dir.py "$RUNNER_TEMP/gpuaddon.bin" "$RUNNER_TEMP/gpuaddon-bootshim.bin" \
+            bootshim "$RUNNER_TEMP/bootshim-root/bootshim"
+          mv "$RUNNER_TEMP/gpuaddon-bootshim.bin" "$RUNNER_TEMP/gpuaddon.bin"
+          python3 - <<'PY'
+          import importlib.util, os, subprocess, sys
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location('build_boot_runtime', 'scripts/build-boot-runtime.py')
+          module = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+          work = Path(os.environ['RUNNER_TEMP']) / 'addon-cdhashes'
+          work.mkdir(parents=True, exist_ok=True)
+          hashes = module.addon_hashes(Path(os.environ['RUNNER_TEMP']) / 'gpuaddon.bin', work)
+          print('owner addon CDHashes:', hashes)
+          assert len(hashes) >= 3, hashes
+          subprocess.run([sys.executable, 'scripts/trust-append-module.py',
+                          os.environ['RUNNER_TEMP'] + '/original-trust.bundle',
+                          os.environ['RUNNER_TEMP'] + '/owner-trust.bundle', *hashes], check=True)
+          PY
+          python3 - "$RUNNER_TEMP/gpuaddon.bin" <<'PY'
+          import struct, sys, zlib
+          from pathlib import Path
+          d = Path(sys.argv[1]).read_bytes()
+          assert d[:8] == b'NGPUADD2'
+          n = struct.unpack_from('<I', d, 8)[0]
+          at, names = 24, []
+          for _ in range(n):
+              plen, mode, size, packed = struct.unpack_from('<IIQQ', d, at); at += 24
+              name = d[at:at+plen-1].decode(); at += (plen + 7) & ~7
+              body = zlib.decompress(d[at:at+packed]); at += (packed + 7) & ~7
+              assert len(body) == size
+              names.append((name, mode))
+          assert ('bootshim/apfs_boot_util', 0o755) in names, names
+          print('bootshim added:', [name for name, _ in names if name.startswith('bootshim/')])
+          PY
+          ls -l "$RUNNER_TEMP/owner-trust.bundle"
+          shasum -a 256 "$RUNNER_TEMP/owner-trust.bundle"
+
       - name: Build the boot payload
         working-directory: framework
         env:
           UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id }}
         run: |
           ./unixnu build payload \
-            --unique-chip-id "$UNIQUE_CHIP_ID"             --trust-cache "$RUNNER_TEMP/original-trust.bundle" \
+            --unique-chip-id "$UNIQUE_CHIP_ID" \
+            --owner-trust-cache "$RUNNER_TEMP/owner-trust.bundle" \
             --data-ramdisk "$RUNNER_TEMP/seed/data.dbr" \
             --gpu-addon "$RUNNER_TEMP/gpuaddon.bin" \
             --kernel-arg mali=4 --kernel-arg connsys=4 --kernel-arg touch=4 \
@@ -375,4 +422,6 @@ jobs:
         if: always()
         run: |
           rm -rf framework/out "$RUNNER_TEMP/payload-stage" "$RUNNER_TEMP/payload.tar.gz" \
-            "$RUNNER_TEMP/seed" "$RUNNER_TEMP/sealed" "$RUNNER_TEMP/kcache" \n            "$RUNNER_TEMP/original-trust.bundle" "$RUNNER_TEMP/trustpaths"
+            "$RUNNER_TEMP/seed" "$RUNNER_TEMP/sealed" "$RUNNER_TEMP/kcache" \
+            "$RUNNER_TEMP/original-trust.bundle" "$RUNNER_TEMP/owner-trust.bundle" \
+            "$RUNNER_TEMP/bootshim-root" "$RUNNER_TEMP/addon-cdhashes" "$RUNNER_TEMP/trustpaths"
