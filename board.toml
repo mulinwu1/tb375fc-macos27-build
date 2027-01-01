@@ -61,7 +61,7 @@ loader = "firmware"
 title = "UniXNU"
 # use_contiguous_hint=0 (as UniXNU-sheng/uke/j716f): with the hint, arm_vm_prot_finalize in
 # machine_lockdown hits the arm_vm_init.c:1107 hint assertion on this board (devloop 20261108T163208Z).
-kernel_args = ["-v", "serial=3", "debug=0x14e", "-enable_kprintf_spam", "use_contiguous_hint=0", "tbroot=1", "tb_unverified=1", "tb_skip_ignition=1", "apfs-boot-shim=1", "tbroot_lba=45633784", "tbroot_blocks=3538432", "tbroot_uuid=84581E99-85BE-4957-AC53-2947E887B3E4", "tbsys_lba=49172216", "tbsys_blocks=712192", "tbsys_uuid=6678E466-2F88-4C56-9408-DC7361BAA0BA", "tbapp_lba=49884408", "tbapp_blocks=13312", "tbapp_uuid=F2AEA010-C8EB-4AF8-92A9-4B90781CD668"]
+kernel_args = ["-v", "serial=3", "debug=0x14e", "-enable_kprintf_spam", "use_contiguous_hint=0", "tbroot=1", "tb_unverified=1", "tb_skip_ignition=1", "apfs-boot-shim=1", "data-persist=2", "data-reset=1", "tbroot_lba=45633784", "tbroot_blocks=3538432", "tbroot_uuid=84581E99-85BE-4957-AC53-2947E887B3E4", "tbsys_lba=49172216", "tbsys_blocks=712192", "tbsys_uuid=6678E466-2F88-4C56-9408-DC7361BAA0BA", "tbapp_lba=49884408", "tbapp_blocks=13312", "tbapp_uuid=F2AEA010-C8EB-4AF8-92A9-4B90781CD668"]
 
 [payload.runtime]
 # macOS 27.3 profile: the owner apfs_boot_util shim (bootshim/apfs_boot_util in the addon) replaces the

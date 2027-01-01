@@ -94,8 +94,9 @@ int tb375fc_ufs_read_block(uint32_t lba, void *out);
 int tb375fc_ufs_read_blocks(uint32_t lba, uint32_t count, void *out);
 int tb375fc_ufs_read_lun_block(uint8_t lun, uint32_t lba, void *out);
 
-/* Write-once bounded write window for iPadOS 27 64 GiB persistent Data [16,350,000 .. 33,128,000).
- * Writes remain 100% disabled until explicitly unlocked once for a verified LUN2 range. */
+/* Write-once bounded write window for this 256 GB tablet's tb_ipados free area
+ * [49,897,720 .. 62,410,744). Writes remain 100% disabled until explicitly unlocked once
+ * for a verified LUN2 range. */
 int tb375fc_ufs_set_write_window(uint8_t lun, uint32_t first_lba, uint32_t blocks);
 int tb375fc_ufs_write_blocks(uint32_t lba, uint32_t count, const void *in, int fua);
 int tb375fc_ufs_write_mrdump_block(uint32_t lba, const void *in);

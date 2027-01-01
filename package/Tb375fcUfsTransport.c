@@ -44,11 +44,11 @@ static uint32_t bounce_xfer_bytes = BLOCK;
 static uint32_t io_lock, enabled, error_code = TB375FC_UFS_NOT_READY;
 static uint32_t write_win_locked = 0, write_win_first = 0, write_win_blocks = 0;
 static uint8_t  write_win_lun = 0xffu;
-/* The only writable LUN2 zone on this 256 GB tablet is inside tb_ipados (sdc83)
- * [45633528 .. 62410744). Android userdata [2803712 .. 45633528) stays unwritable.
- * PersistStore (data-persist) still uses the 128 GB layout and is not enabled for
- * this device; any such request is rejected by the safe-zone check below. */
-#define TB375FC_IPADOS_DATA_FLOOR_LBA      45633528u
+/* The only writable LUN2 zone on this 256 GB tablet is the free part of tb_ipados
+ * after the three read-only root windows (OS/SystemOS/AppOS) and before tb_ipados
+ * ends: [49897720 .. 62410744). Android userdata [2803712 .. 45633528) and the root
+ * windows stay unwritable; any request outside this safe zone is rejected below. */
+#define TB375FC_IPADOS_DATA_FLOOR_LBA      49897720u
 #define TB375FC_IPADOS_DATA_CEIL_EXCL_LBA  62410744u
 
 static int range_in_safe_zone(uint32_t first, uint32_t count)

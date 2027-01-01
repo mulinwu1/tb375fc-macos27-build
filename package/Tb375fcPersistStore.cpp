@@ -4,15 +4,16 @@
  * Boot-arg gated:
  *   data-persist=0 (default): completely disabled (volatile RAM Data disk)
  *   data-persist=1          : strictly READ-ONLY probe (verifies live GPT + samples target LBA window, ZERO writes)
- *   data-persist=2          : bounded READ-WRITE PersistOverlay strictly inside LUN2 [16,350,000 .. 33,127,999]
+ *   data-persist=2          : bounded READ-WRITE PersistOverlay strictly inside this 256 GB tablet's
+ *                             tb_ipados free area [49,897,720 .. 62,410,743]
  *
  * Hard Triple-OS Safety Guarantees:
- *   - SINGLE write zone ONLY: [16,350,000 .. 33,128,000) (16,778,000 blocks = 64.0030 GiB).
- *   - Android userdata [2,803,712 .. 16,349,999] is strictly below the floor.
- *   - macOS 27.3 Boot 162 Data [33,128,000 .. 49,906,175] & RO roots [49,914,112 .. 54,211,840] are strictly above ceiling.
- *   - iPadOS 27 RO roots [54,220,000 .. 62,410,743] are strictly above ceiling (read-only in kernel).
- *   - Live LUN2 GPT verification (LBA 1 "EFI PART" + sdc80 "userdata" == [2,803,712 .. 16,349,999] isolated 51.67 GiB Android partition) required before open.
- *   - Underlying Tb375fcUfsTransport independently enforces [16,350,000 .. 33,128,000) directly on every WRITE(10) UPIU CDB.
+ *   - SINGLE write zone ONLY: [49,897,720 .. 62,410,744) (12,513,024 blocks = 47.73 GiB).
+ *   - This tablet's GPT: userdata [2,803,712 .. 45,633,527], tb_ipados [45,633,528 .. 62,410,743].
+ *   - Read-only root windows inside tb_ipados: OS [45,633,784 .. 49,172,215], SystemOS [49,172,216 .. 49,884,407],
+ *     AppOS [49,884,408 .. 49,897,719]; the write zone starts strictly after all three.
+ *   - Live LUN2 GPT verification (LBA 1 "EFI PART", "userdata" and "tb_ipados" names and bounds) required before open.
+ *   - Underlying Tb375fcUfsTransport independently enforces [49,897,720 .. 62,410,744) directly on every WRITE(10) UPIU CDB.
  */
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
@@ -26,11 +27,13 @@ extern volatile uint64_t native_data_persist_syncs;
 }
 
 namespace {
-constexpr uint32_t kPersistFirstLba      = 21260288u; /* 128 GB sdc83 macOS 27.3 32 GiB Data window start (after OS+SystemOS+AppOS) */
-constexpr uint32_t kPersistCeilExcl      = 29660000u; /* Hard ceiling strictly inside sdc83 (<= 31,170,551) */
-constexpr uint32_t kPersistMaxBlocks     = kPersistCeilExcl - kPersistFirstLba; /* 8,397,264 blocks = 32.033 GiB */
+constexpr uint32_t kPersistFirstLba      = 49897720u; /* tb_ipados free area start, strictly after OS+SystemOS+AppOS windows */
+constexpr uint32_t kPersistCeilExcl      = 62410744u; /* tb_ipados end exclusive (last LBA 62410743) */
+constexpr uint32_t kPersistMaxBlocks     = kPersistCeilExcl - kPersistFirstLba; /* 12,513,024 blocks = 47.73 GiB */
 constexpr uint32_t kUserdataFirstLba     = 2803712u;
-constexpr uint32_t kUserdataLastLba      = 16987135u; /* 128 GB TB375FC sdc80 Android userdata (strictly below sdc83) */
+constexpr uint32_t kUserdataLastLba      = 45633527u; /* 256 GB TB375FC Android userdata (strictly below tb_ipados) */
+constexpr uint32_t kIpadOsFirstLba       = 45633528u;
+constexpr uint32_t kIpadOsLastLba        = 62410743u;
 constexpr unsigned kBusyRetries          = 2000u;
 
 static uint32_t g_mode = 0;
@@ -120,11 +123,11 @@ unsigned native_ufs_store_gpt_check(void)
         return 3u;
     }
 
-    bool found = false;
-    uint64_t ud_first = 0, ud_last = 0;
+    bool found = false, found_ipados = false;
+    uint64_t ud_first = 0, ud_last = 0, ip_first = 0, ip_last = 0;
     const uint32_t per_block = 4096u / entry_size;
     const uint32_t table_blocks = (num_entries + per_block - 1u) / per_block;
-    for (uint32_t b = 0; b < table_blocks && !found; ++b) {
+    for (uint32_t b = 0; b < table_blocks; ++b) {
         if (ufs_read_retry((uint32_t)entry_lba + b, 1u, blk) != 0) {
             IOFree(blk, 4096);
             return 4u;
@@ -134,25 +137,39 @@ unsigned native_ufs_store_gpt_check(void)
             if (idx >= num_entries) break;
             const uint8_t *ent = blk + e * entry_size;
             static const char kTarget[9] = "userdata";
-            bool match = true;
+            static const char kIpadTarget[10] = "tb_ipados";
+            bool match = true, match_ipados = true;
             for (unsigned c = 0; c < 9; ++c) {
                 uint16_t ch = (uint16_t)ent[56 + c * 2] | ((uint16_t)ent[57 + c * 2] << 8);
                 if (ch != (uint16_t)kTarget[c]) { match = false; break; }
+            }
+            for (unsigned c = 0; c < 10; ++c) {
+                uint16_t ch = (uint16_t)ent[56 + c * 2] | ((uint16_t)ent[57 + c * 2] << 8);
+                if (ch != (uint16_t)kIpadTarget[c]) { match_ipados = false; break; }
             }
             if (match) {
                 ud_first = rd_le64(ent + 32);
                 ud_last  = rd_le64(ent + 40);
                 found = true;
-                break;
+            }
+            if (match_ipados) {
+                ip_first = rd_le64(ent + 32);
+                ip_last  = rd_le64(ent + 40);
+                found_ipados = true;
             }
         }
     }
     IOFree(blk, 4096);
-    if (!found) return 5u;
+    if (!found || !found_ipados) return 5u;
     if (ud_first != kUserdataFirstLba || ud_last != kUserdataLastLba) {
         IOLog("Tb375fcPersistStore(iPadOS27): GPT userdata mismatch got=[%llu..%llu] want=[%u..%u]\n",
               ud_first, ud_last, kUserdataFirstLba, kUserdataLastLba);
         return 6u;
+    }
+    if (ip_first != kIpadOsFirstLba || ip_last != kIpadOsLastLba) {
+        IOLog("Tb375fcPersistStore(iPadOS27): GPT tb_ipados mismatch got=[%llu..%llu] want=[%u..%u]\n",
+              ip_first, ip_last, kIpadOsFirstLba, kIpadOsLastLba);
+        return 7u;
     }
     return 0u;
 }
@@ -165,7 +182,7 @@ int native_ufs_store_open(uint64_t window_blocks, uint64_t *first_lba_out, const
         return 0;
     }
     if (window_blocks == 0 || window_blocks > kPersistMaxBlocks) {
-        if (why_out) *why_out = "window_blocks exceeds iPadOS 27 64 GiB zone";
+        if (why_out) *why_out = "window_blocks exceeds 256 GB tb_ipados free zone";
         return 0;
     }
     const unsigned gpt = native_ufs_store_gpt_check();
@@ -176,7 +193,7 @@ int native_ufs_store_open(uint64_t window_blocks, uint64_t *first_lba_out, const
     const uint32_t chosen_first = kPersistFirstLba;
     const uint64_t end_lba_excl = (uint64_t)chosen_first + window_blocks;
     if (end_lba_excl > kPersistCeilExcl) {
-        if (why_out) *why_out = "window exceeds iPadOS 27 ceiling 33128000";
+        if (why_out) *why_out = "window exceeds tb_ipados ceiling 62410744";
         return 0;
     }
 
